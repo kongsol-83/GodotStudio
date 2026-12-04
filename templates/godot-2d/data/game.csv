@@ -1,0 +1,2 @@
+key,value,type,min,max,step,desc
+game.first_scene,hello,string,,,,게임을 켜면 처음 여는 씬 ID (scenes.csv)

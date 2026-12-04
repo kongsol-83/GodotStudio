@@ -1,0 +1,12 @@
+{
+  "mcpAllowlist": [
+    "godot-ai:*",
+    "steam:search_games",
+    "steam:get_game",
+    "steam:get_items",
+    "steam:get_game_reviews",
+    "steam:get_review_histogram",
+    "steam:discover_games",
+    "steam:get_game_news"
+  ]
+}

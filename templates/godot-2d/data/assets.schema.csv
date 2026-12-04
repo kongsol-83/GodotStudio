@@ -1,0 +1,6 @@
+column,type,min,max,ref,required,desc
+id,string,,,,true,에셋 ID
+path,path,,,,true,res:// 경로
+kind,string,,,,true,image 또는 audio 또는 font
+source,string,,,,true,출처(생성 모델, 사람, 사이트)
+license,string,,,,true,라이선스

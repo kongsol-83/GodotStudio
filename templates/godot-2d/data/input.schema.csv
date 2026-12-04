@@ -1,0 +1,4 @@
+column,type,min,max,ref,required,desc
+id,string,,,,true,입력 액션 이름
+keys,string,,,,true,키 이름을 | 로 구분 (예: Left|A)
+desc,string,,,,false,설명

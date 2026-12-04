@@ -1,0 +1,4 @@
+column,type,min,max,ref,required,desc
+id,string,,,,true,문구 ID
+ko,string,,,,true,한국어
+en,string,,,,false,영어

@@ -1,0 +1,53 @@
+{
+  "mcpServers": {
+    "godot-ai": {
+      "command": "${workspaceFolder}/.cache/uv/uvx.exe",
+      "args": [
+        "--isolated",
+        "--no-config",
+        "--no-env-file",
+        "--no-sources",
+        "--no-build",
+        "--index-strategy",
+        "first-index",
+        "--keyring-provider",
+        "disabled",
+        "--exclude-newer",
+        "2026-11-16T18:00:00Z",
+        "--exclude-newer-package",
+        "godot-ai=false",
+        "--python",
+        ">=3.11,<3.15",
+        "--index",
+        "https://pypi.org/simple",
+        "--default-index",
+        "https://pypi.org/simple",
+        "--find-links",
+        "https://pypi.org/simple/godot-ai/",
+        "--link-mode",
+        "copy",
+        "--from",
+        "godot-ai==4.4.2",
+        "godot-ai",
+        "attach",
+        "--port",
+        "8000",
+        "--ws-port",
+        "9500",
+        "--disable-telemetry"
+      ],
+      "env": {
+        "GODOT_AI_DISABLE_TELEMETRY": "true"
+      }
+    },
+    "steam": {
+      "command": "node",
+      "args": [
+        "${workspaceFolder}/.cache/mcp/steam-games-mcp/0.18.0/package/dist/index.js"
+      ],
+      "env": {
+        "LOG_LEVEL": "warn"
+      }
+    }
+  }
+}

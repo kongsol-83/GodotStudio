@@ -1,0 +1,6 @@
+key,value,type,min,max,step,desc
+ui.color.background,#1e1f26,color,,,,배경색
+ui.color.text,#f2f2f2,color,,,,기본 글자색
+ui.font.title,48,int,8,160,1,제목 글자 크기
+ui.font.body,24,int,8,96,1,본문 글자 크기
+ui.margin,32,int,0,400,1,화면 가장자리 여백

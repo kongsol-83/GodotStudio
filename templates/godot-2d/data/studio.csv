@@ -1,0 +1,4 @@
+key,value,type,min,max,step,desc
+studio.key.tuning,F10,string,,,,튜닝 패널을 여닫는 키
+studio.key.note,F9,string,,,,CD 메모를 남기는 키
+studio.hot_reload_interval,0.5,float,0.1,5,0.1,데이터 파일 변경을 확인하는 간격(초)

@@ -1,0 +1,3 @@
+column,type,min,max,ref,required,desc
+id,string,,,,true,씬 ID
+path,path,,,,true,res:// 경로

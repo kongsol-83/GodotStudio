@@ -1,0 +1,30 @@
+{
+  "name": "godostudio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Godot 기반 에이전틱 게임 스튜디오",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "setup": "node tools/godot.mjs install",
+    "doctor": "node tools/doctor.mjs",
+    "godot": "node tools/godot.mjs",
+    "scaffold": "node tools/scaffold.mjs create",
+    "data": "node tools/data.mjs",
+    "lint": "node tools/lint.mjs run",
+    "design": "node tools/design.mjs",
+    "ledger": "node tools/ledger.mjs",
+    "check": "node tools/check.mjs run",
+    "capture": "node tools/capture.mjs",
+    "checkpoint": "node tools/checkpoint.mjs",
+    "report": "node tools/report.mjs",
+    "research": "node tools/research.mjs",
+    "art": "node tools/art.mjs",
+    "audio": "node tools/audio.mjs",
+    "export": "node tools/export.mjs",
+    "validate": "node tools/validate.mjs",
+    "test": "node --test tests/*.test.mjs"
+  }
+}
