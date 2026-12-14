@@ -1,19 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { listContracts, readContract } from './contract.mjs';
-import { unusedRoles } from './ledger.mjs';
-
-export const DECISION_SKILLS = ['gds-kickoff'];
-export const EXECUTION_SKILLS = ['gds-run', 'gds-tune'];
-const APPROVAL = /승인을\s*(받|요청)|확인을\s*받(으|아|고)|컨펌|물어보(세요|고)|에게\s*물어(보|봐)|허락을\s*(받|구)/;
-
 export function frontmatter(text) {
   const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!m) return null;
   const out = {};
   for (const line of m[1].split(/\r?\n/)) {
-    const kv = line.match(/^(\w+):\s*(.*)$/);
+    const kv = line.match(/^([\w-]+):\s*(.*)$/);
     if (kv) out[kv[1]] = kv[2].trim();
   }
   return out;
@@ -31,110 +24,131 @@ function walk(dir, ext, out = []) {
   return out;
 }
 
-export function validateStudio(root, config) {
+export function validateStudio(root, config = {}) {
   const errors = [];
-  const report = {};
   const rel = (f) => path.relative(root, f).split(path.sep).join('/');
-  const skillsDir = path.join(root, '.cursor', 'skills');
-  const agentsDir = path.join(root, '.cursor', 'agents');
-  const texts = [];
-  const skills = new Set(existsSync(skillsDir) ? readdirSync(skillsDir).filter((n) => n.startsWith('gds-')) : []);
+  const budgets = {
+    agentsMdMaxChars: config.budgets?.agentsMdMaxChars ?? 6000,
+    skillMaxChars: config.budgets?.skillMaxChars ?? 7500,
+    skillListingMaxChars: config.budgets?.skillListingMaxChars ?? 4500,
+  };
 
-  for (const name of skills) {
+  // 1. Always-on AGENTS.md budget guard
+  const agentsMdFile = path.join(root, 'AGENTS.md');
+  let agentsMdChars = 0;
+  if (!existsSync(agentsMdFile)) {
+    errors.push('AGENTS.md 가 없습니다');
+  } else {
+    agentsMdChars = readFileSync(agentsMdFile, 'utf8').length;
+    if (agentsMdChars > budgets.agentsMdMaxChars) {
+      errors.push(`AGENTS.md 크기 초과: ${agentsMdChars}자 (상한 ${budgets.agentsMdMaxChars}자)`);
+    }
+  }
+
+  // 2. Prevent .cursor <-> .agents platform drift
+  for (const forbidden of ['skills', 'rules', 'agents']) {
+    const p = path.join(root, '.cursor', forbidden);
+    if (existsSync(p) && readdirSync(p).length > 0) {
+      errors.push(`.cursor/${forbidden}/ 에 파일이 있습니다. 단일 SSOT(.agents/skills/ 및 루트 AGENTS.md)를 사용하세요`);
+    }
+  }
+
+  // 3. Independent .agents/skills validation (composable: removing any skill never breaks validation)
+  const skillsDir = path.join(root, '.agents', 'skills');
+  const skillEntries = existsSync(skillsDir)
+    ? readdirSync(skillsDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort()
+    : [];
+  const skillsReport = [];
+  let skillListingChars = 0;
+
+  for (const name of skillEntries) {
     const file = path.join(skillsDir, name, 'SKILL.md');
     if (!existsSync(file)) {
       errors.push(`${rel(path.join(skillsDir, name))}: SKILL.md 가 없습니다`);
       continue;
     }
     const text = readFileSync(file, 'utf8');
-    texts.push({ file, text });
     const fm = frontmatter(text);
     if (!fm?.name || fm.name !== name) errors.push(`${rel(file)}: frontmatter name 이 폴더 이름(${name})과 다릅니다`);
-    if (!fm?.description) errors.push(`${rel(file)}: description 이 없습니다`);
-    if (DECISION_SKILLS.includes(name) && !text.includes('AskQuestion')) errors.push(`${rel(file)}: 결정 구간 스킬에 AskQuestion 절차가 없습니다`);
-    if (EXECUTION_SKILLS.includes(name)) {
-      if (text.includes('AskQuestion')) errors.push(`${rel(file)}: 실행 구간 스킬에 AskQuestion 이 있습니다`);
-      const m = text.match(APPROVAL);
-      if (m) errors.push(`${rel(file)}: 실행 구간 스킬에 승인 구문이 있습니다("${m[0]}")`);
+    if (!fm?.description || fm.description.length < 15) errors.push(`${rel(file)}: description 이 비었거나 너무 짧습니다`);
+    if (text.length > budgets.skillMaxChars) {
+      errors.push(`${rel(file)}: 크기 초과 ${text.length}자 (상한 ${budgets.skillMaxChars}자)`);
     }
+    const listingLen = (fm?.name?.length ?? 0) + (fm?.description?.length ?? 0);
+    skillListingChars += listingLen;
+    skillsReport.push({ name, chars: text.length, listingChars: listingLen });
   }
 
-  const agentFiles = existsSync(agentsDir) ? readdirSync(agentsDir).filter((f) => f.endsWith('.md')) : [];
-  const agents = new Set();
-  for (const f of agentFiles) {
-    const file = path.join(agentsDir, f);
-    const text = readFileSync(file, 'utf8');
-    texts.push({ file, text });
-    const fm = frontmatter(text);
-    const stem = f.slice(0, -3);
-    agents.add(stem);
-    if (!fm?.name || fm.name !== stem) errors.push(`${rel(file)}: frontmatter name 이 파일 이름(${stem})과 다릅니다`);
-    if (!fm?.description || fm.description.length < 20) errors.push(`${rel(file)}: description 이 비었거나 너무 짧습니다(언제 맡기는지 적으세요)`);
+  if (skillListingChars > budgets.skillListingMaxChars) {
+    errors.push(`.agents/skills 메타데이터 합계 초과: ${skillListingChars}자 (상한 ${budgets.skillListingMaxChars}자)`);
   }
 
-  const specialties = new Map();
-  for (const r of config.roster) {
-    if (specialties.has(r.specialty)) errors.push(`roster: 전문성 ${r.specialty} 가 ${specialties.get(r.specialty)} 와 ${r.role} 두 역할에 걸려 있습니다`);
-    specialties.set(r.specialty, r.role);
-    if (!agents.has(r.role)) errors.push(`roster: ${r.role} 의 에이전트 파일(.cursor/agents/${r.role}.md)이 없습니다`);
-    else if (!/^## 인계\s*$/m.test(readFileSync(path.join(agentsDir, `${r.role}.md`), 'utf8'))) errors.push(`.cursor/agents/${r.role}.md: "## 인계" 절이 없습니다. 실행 구간이 이 역할의 인계를 읽습니다(templates/role-card.md)`);
-  }
-
-  const projects = path.join(root, 'projects');
-  const ledgerUnits = [];
-  for (const slug of existsSync(projects) ? readdirSync(projects) : []) {
-    const units = path.join(projects, slug, 'design', 'units');
-    for (const id of listContracts(units)) {
-      const c = readContract(units, id);
-      for (const need of c.meta.needs ?? []) if (!specialties.has(need)) errors.push(`projects/${slug}/design/units/${id}.md: 필요 전문성 ${need} 가 roster 에 없습니다`);
-    }
-    const ledgerFile = path.join(projects, slug, '.studio', 'ledger.json');
-    if (existsSync(ledgerFile)) ledgerUnits.push(...(JSON.parse(readFileSync(ledgerFile, 'utf8')).units ?? []));
-  }
-  report.unusedRoles = unusedRoles(config.roster, ledgerUnits);
-
-  for (const { file, text } of texts) {
-    for (const m of text.matchAll(/`((?:\.cursor|tools|templates)\/[^`\s<>*]+?)`/g)) {
-      const target = m[1].replace(/[),.]$/, '');
-      if (/\{|\[/.test(target)) continue;
-      if (!existsSync(path.join(root, target))) errors.push(`${rel(file)}: 가리키는 파일이 없습니다(${target})`);
-    }
-    for (const name of new Set(text.match(/\bgds-[a-z][a-z0-9-]*[a-z0-9]/g) ?? [])) {
-      if (!agents.has(name) && !skills.has(name)) errors.push(`${rel(file)}: ${name} 라는 역할이나 스킬이 없습니다`);
-    }
-  }
-
+  // 4. Hooks integrity
   const hooksFile = path.join(root, '.cursor', 'hooks.json');
   if (existsSync(hooksFile)) {
     for (const [event, list] of Object.entries(JSON.parse(readFileSync(hooksFile, 'utf8')).hooks ?? {})) {
       for (const h of list) {
         const script = String(h.command ?? '').match(/node (\S+\.mjs)/)?.[1];
-        if (script && !existsSync(path.join(root, script))) errors.push(`.cursor/hooks.json ${event}: ${script} 가 없습니다`);
+        if (script && !existsSync(path.join(root, script))) {
+          errors.push(`.cursor/hooks.json ${event}: ${script} 가 없습니다`);
+        }
       }
     }
   }
 
-  for (const f of [...walk(path.join(root, 'tools'), '.mjs'), ...walk(path.join(root, '.cursor', 'hooks'), '.mjs'), ...walk(path.join(root, 'tests'), '.mjs')]) {
-    if (readFileSync(f).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) errors.push(`${rel(f)}: UTF-8 BOM 이 있습니다`);
+  // 5. Template core runners integrity
+  for (const req of ['templates/godot-2d/core/parse_all.gd', 'templates/godot-2d/core/test_runner.gd']) {
+    if (!existsSync(path.join(root, req))) errors.push(`필수 템플릿 파일이 없습니다: ${req}`);
   }
 
+  // 6. Zero UTF-8 BOM in .mjs files
+  for (const f of [
+    ...walk(path.join(root, 'tools'), '.mjs'),
+    ...walk(path.join(root, '.cursor', 'hooks'), '.mjs'),
+    ...walk(path.join(root, 'tests'), '.mjs'),
+  ]) {
+    if (readFileSync(f).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) {
+      errors.push(`${rel(f)}: UTF-8 BOM 이 있습니다`);
+    }
+  }
+
+  // 7. tools/dev hygiene (universal scripts only, no hardcoded project slugs)
   const devDir = path.join(root, 'tools', 'dev');
-  const slugs = existsSync(projects) ? readdirSync(projects) : [];
-  report.devTools = [];
+  const projectsDir = path.join(root, 'projects');
+  const slugs = existsSync(projectsDir) ? readdirSync(projectsDir) : [];
+  const devTools = [];
   for (const name of existsSync(devDir) ? readdirSync(devDir).filter((n) => n.endsWith('.mjs')).sort() : []) {
     const text = readFileSync(path.join(devDir, name), 'utf8');
     const usage = text.split(/\r?\n/).find((l) => l.startsWith('// 사용법:'));
-    if (!usage?.includes(`tools/dev/${name}`)) errors.push(`tools/dev/${name}: "// 사용법: node tools/dev/${name} <인자>   <하는 일>" 줄이 없습니다. 다음에 쓰는 쪽이 이 줄로 찾습니다`);
-    else report.devTools.push({ file: `tools/dev/${name}`, usage: usage.slice('// 사용법:'.length).trim() });
+    if (!usage?.includes(`tools/dev/${name}`)) {
+      errors.push(`tools/dev/${name}: "// 사용법: node tools/dev/${name} ..." 줄이 없습니다`);
+    } else {
+      devTools.push(`tools/dev/${name}`);
+    }
     const fixed = slugs.find((slug) => new RegExp(`projects[\\\\/]${slug}(?![\\w-])`).test(text));
-    if (fixed) errors.push(`tools/dev/${name}: 프로젝트 ${fixed} 가 박혀 있습니다. 슬러그를 인자로 받으세요`);
+    if (fixed) errors.push(`tools/dev/${name}: 프로젝트 ${fixed} 가 하드코딩되어 있습니다`);
   }
 
-  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
-  for (const [name, cmd] of Object.entries(pkg.scripts ?? {})) {
-    const m = cmd.match(/node (tools\/[\w.-]+\.mjs)/);
-    if (m && !existsSync(path.join(root, m[1]))) errors.push(`package.json scripts.${name}: ${m[1]} 가 없습니다`);
+  // 8. package.json scripts exist
+  const pkgFile = path.join(root, 'package.json');
+  if (existsSync(pkgFile)) {
+    const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'));
+    for (const [name, cmd] of Object.entries(pkg.scripts ?? {})) {
+      const m = String(cmd).match(/node (tools\/[\w.-]+\.mjs)/);
+      if (m && !existsSync(path.join(root, m[1]))) errors.push(`package.json scripts.${name}: ${m[1]} 가 없습니다`);
+    }
   }
 
-  return { errors, report };
+  return {
+    errors,
+    report: {
+      budgets: {
+        agentsMd: { chars: agentsMdChars, max: budgets.agentsMdMaxChars },
+        skillListing: { chars: skillListingChars, max: budgets.skillListingMaxChars },
+        skillMax: budgets.skillMaxChars,
+      },
+      skills: skillsReport,
+      devTools,
+    },
+  };
 }

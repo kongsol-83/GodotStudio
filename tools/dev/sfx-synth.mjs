@@ -1,4 +1,4 @@
-// 사용법: node tools/dev/sfx-synth.mjs make <레시피 json> <출력 폴더> [--register <slug>] | measure <wav 파일...>   레시피대로 효과음 WAV(16비트 모노)를 합성하고 길이, 피크, RMS, 앞뒤 무음을 잰다. --register 를 주면 tools/audio.mjs add 로 assets.csv 에 올린다
+// 사용법: node tools/dev/sfx-synth.mjs make <레시피 json> <출력 폴더> [--register <slug>] | measure <wav 파일...>   레시피대로 효과음 WAV(16비트 모노)를 합성하고 길이, 피크와 피크가 오는 때, RMS, 가장 센 100ms 의 RMS, 앞뒤 무음, 첫 표본과 끝 표본의 값(16비트. 0 에서 멀면 틱이 난다)을 잰다. --register 를 주면 tools/audio.mjs add 로 assets.csv 에 올린다
 //
 // 레시피: { "rate": 44100, "license": "<라이선스>", "sounds": { "<에셋 ID>": { "rms_db": -16, "peak_db": -3, "layers": [ <겹> ] } } }
 // 겹: wave(sine|square|saw|triangle|noise), f0, f1(끝 주파수. 없으면 f0), start, dur, attack, decay(진폭이 1/e 로 주는 시간. 없으면 끝까지 유지), gain, hp, lp, seed. 시간은 전부 ms, 주파수는 Hz
@@ -11,6 +11,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const SILENCE_DB = -50;
 const TRIM_DB = -66;
 const FADE_OUT_MS = 4;
+const LOUD_WINDOW_MS = 100;
 const DEFAULT_LICENSE = '자체 합성 (제3자 음원 없음)';
 
 const db = (v) => (v > 0 ? 20 * Math.log10(v) : -Infinity);
@@ -100,12 +101,16 @@ function describe(layer) {
 function measure(samples, rate) {
   const threshold = lin(SILENCE_DB);
   let peak = 0;
+  let peakAt = 0;
   let sum = 0;
   let first = -1;
   let last = -1;
   for (let i = 0; i < samples.length; i++) {
     const a = Math.abs(samples[i]);
-    if (a > peak) peak = a;
+    if (a > peak) {
+      peak = a;
+      peakAt = i;
+    }
     sum += samples[i] * samples[i];
     if (a >= threshold) {
       if (first < 0) first = i;
@@ -113,12 +118,24 @@ function measure(samples, rate) {
     }
   }
   const ms = (count) => round1((count / rate) * 1000);
+  const win = Math.min(samples.length, Math.round((LOUD_WINDOW_MS / 1000) * rate));
+  let acc = 0;
+  let loud = 0;
+  for (let i = 0; i < samples.length; i++) {
+    acc += samples[i] * samples[i];
+    if (i >= win) acc -= samples[i - win] * samples[i - win];
+    if (i >= win - 1 && acc > loud) loud = acc;
+  }
   return {
     length_ms: ms(samples.length),
     peak_db: round1(db(peak)),
+    peak_at_ms: ms(peakAt),
     rms_db: round1(db(Math.sqrt(sum / Math.max(1, samples.length)))),
+    loud_100ms_db: round1(db(Math.sqrt(loud / Math.max(1, win)))),
     lead_silence_ms: first < 0 ? null : ms(first),
     tail_silence_ms: last < 0 ? null : ms(samples.length - 1 - last),
+    first_sample_16: samples.length ? Math.round(samples[0] * 32768) : null,
+    last_sample_16: samples.length ? Math.round(samples[samples.length - 1] * 32768) : null,
   };
 }
 

@@ -8,6 +8,11 @@ const HARMONIC_SHARE = 0.65;
 const SPACING_SPAN = 3;
 const INSET_FROM = 4;
 const AXIS_TOLERANCE = 1.15;
+const PART_TOLERANCE = 0.06;
+const SQUARE_WITHIN = 1.05;
+const RUN_EDGE = 24;
+const RUN_MIN = 3;
+const RUN_MAX = 96;
 const MODES = ['sprite', 'cover'];
 const ANCHORS = ['center', 'bottom'];
 
@@ -137,17 +142,16 @@ function peakNear(magnitude, center, halfWidth, step) {
 }
 
 // 두 축의 칸은 몇 % 만 다르다. 한 축만 보면 작은 그림에서 칸의 절반이나 무늬를 칸으로 잡으므로, 두 축의 스펙트럼을 같은 주기 근처에서 더해 주기를 고르고 축마다 다듬는다
-export function findCell(img) {
+function jointPeriods(profiles) {
   const axes = [];
   let longest = MAX_PERIOD;
-  for (const axis of ['x', 'y']) {
-    const profile = edgeProfile(img, axis);
-    if (profile.length / 4 <= MIN_PERIOD * 2 || !profile.some((v) => v > 0)) continue;
+  profiles.forEach((profile, axis) => {
+    if (profile.length / 4 <= MIN_PERIOD * 2 || !profile.some((v) => v > 0)) return;
     const spacing = peakSpacing(profile);
     longest = Math.min(longest, profile.length / 4, spacing ? spacing * SPACING_SPAN : MAX_PERIOD);
     axes.push({ axis, n: profile.length, at: spectrum(profile) });
-  }
-  if (!axes.length || longest <= MIN_PERIOD) fail('픽셀 한 칸의 크기를 못 찾았습니다. 그림이 너무 작거나 색이 한 가지입니다. --cell <화소> 로 주세요');
+  });
+  if (!axes.length || longest <= MIN_PERIOD) return null;
   const step = 1 / (4 * Math.max(...axes.map((a) => a.n)));
   const first = 1 / longest;
   const count = Math.floor((1 / MIN_PERIOD - first) / step) + 1;
@@ -168,15 +172,77 @@ export function findCell(img) {
     if (k < 0) break;
     if (joint(k) >= joint(best) * HARMONIC_SHARE) chosen = k;
   }
-  const found = {};
+  const found = [];
   for (const a of axes) {
     const frequency = first + peak(a, chosen) * step;
     const fine = peakNear(a.at, frequency, step, step / 32);
     found[a.axis] = { period: 1 / fine.frequency, score: Math.round(fine.value * 100) / 100 };
   }
-  const x = found.x ?? found.y;
-  const y = found.y ?? found.x;
-  return { x: x.period, y: y.period, score: { x: x.score, y: y.score } };
+  return profiles.map((_, i) => found[i] ?? found.find(Boolean));
+}
+
+// 한 줄에서 색이 바뀌는 자리 사이의 거리 가운데 가장 흔한 값. 외곽선의 굵기에 가깝다. 칸을 못 믿을 때 눈으로 잴 값의 어림으로 낸다
+export function commonRun(img, axis) {
+  const { width, height, data } = img;
+  const along = axis === 'x' ? width : height;
+  const across = axis === 'x' ? height : width;
+  const step = (axis === 'x' ? 1 : width) * 4;
+  const counts = new Float64Array(RUN_MAX + 2);
+  const diffs = new Float64Array(along + 1);
+  for (let j = 0; j < across; j++) {
+    for (let i = 1; i < along; i++) {
+      const at = (axis === 'x' ? j * width + i : i * width + j) * 4;
+      const before = at - step;
+      diffs[i] = Math.abs(data[at] - data[before]) + Math.abs(data[at + 1] - data[before + 1]) + Math.abs(data[at + 2] - data[before + 2]) + Math.abs(data[at + 3] - data[before + 3]);
+    }
+    let last = -1;
+    for (let i = 1; i < along; i++) {
+      if (diffs[i] < RUN_EDGE || diffs[i] <= diffs[i - 1] || diffs[i] < diffs[i + 1]) continue;
+      if (last >= 0 && i - last <= RUN_MAX) counts[i - last]++;
+      last = i;
+    }
+  }
+  let top = 0;
+  const around = (d) => counts[d - 1] + counts[d] + counts[d + 1];
+  for (let d = RUN_MIN; d <= RUN_MAX; d++) if (!top || around(d) > around(top)) top = d;
+  return around(top) > 0 ? top : null;
+}
+
+// 그림 전체에서 찾은 값을 반쪽 넷(위, 아래, 왼쪽, 오른쪽)에서 따로 찾은 값과 대 본다. 물체 하나짜리 그림과 작은 그림은 반쪽마다 다른 값이 나오고, 그때의 값은 절반이나 엉뚱한 주기일 때가 많았다.
+// 믿을 수 있으면 reliable 이 true 다. 두 축의 차이가 SQUARE_WITHIN 을 넘으면 그림의 비율이 눌리지 않게 두 축의 기하평균 하나를 쓴다
+export function findCell(img) {
+  const whole = jointPeriods([edgeProfile(img, 'x'), edgeProfile(img, 'y')]);
+  if (!whole) fail('픽셀 한 칸의 크기를 못 찾았습니다. 그림이 너무 작거나 색이 한 가지입니다. --cell <화소> 로 주세요');
+  const [x, y] = whole;
+  const halfW = img.width >> 1;
+  const halfH = img.height >> 1;
+  const halves = [
+    [x, edgeProfile(crop(img, { x: 0, y: 0, width: img.width, height: halfH }), 'x')],
+    [x, edgeProfile(crop(img, { x: 0, y: halfH, width: img.width, height: img.height - halfH }), 'x')],
+    [y, edgeProfile(crop(img, { x: 0, y: 0, width: halfW, height: img.height }), 'y')],
+    [y, edgeProfile(crop(img, { x: halfW, y: 0, width: img.width - halfW, height: img.height }), 'y')],
+  ];
+  const round = (v) => Math.round(v * 100) / 100;
+  const parts = halves.map(([, profile]) => jointPeriods([profile])?.[0].period ?? null);
+  const reliable = parts.every((part, i) => part !== null && Math.abs(part / halves[i][0].period - 1) <= PART_TOLERANCE);
+  const mean = Math.sqrt(x.period * y.period);
+  const square = Math.max(x.period, y.period) / Math.min(x.period, y.period) > SQUARE_WITHIN;
+  const runs = { x: commonRun(img, 'x'), y: commonRun(img, 'y') };
+  const candidates = [...new Set([mean, ...parts.filter((v) => v !== null), runs.x, runs.y].filter((v) => v !== null).map((v) => Math.round(v * 10) / 10))].sort((a, b) => a - b);
+  return {
+    x: square ? mean : x.period,
+    y: square ? mean : y.period,
+    score: { x: x.score, y: y.score },
+    reliable,
+    measured: { x: round(x.period), y: round(y.period), halves: parts.map((v) => (v === null ? null : round(v))), runs },
+    candidates,
+  };
+}
+
+export function cellDoubt(found) {
+  const { measured } = found;
+  const halves = measured.halves.map((v) => v ?? '못 찾음').join(', ');
+  return `칸 크기를 믿을 만하게 못 찾았습니다. 그림 전체에서는 가로 ${measured.x}, 세로 ${measured.y} 인데 반쪽(위, 아래, 왼쪽, 오른쪽)에서는 ${halves} 입니다. 가장 흔한 선 굵기는 가로 ${measured.runs.x ?? '?'}, 세로 ${measured.runs.y ?? '?'} 화소입니다. 원본을 키워 외곽선이나 계단 한 단의 화소 수를 재서 --cell <화소> 로 주세요. 후보: ${found.candidates.join(', ')}`;
 }
 
 export function gridLines(profile, period) {
@@ -421,9 +487,11 @@ export function medianCut(pixels, count) {
   return out.sort((a, b) => oklab(...fromHex(a))[0] - oklab(...fromHex(b))[0]);
 }
 
-function cellOf(img, given) {
-  if (!given) return findCell(img);
-  return { x: given.x, y: given.y, score: null };
+function cellOf(img, given, strict) {
+  if (given) return { x: given.x, y: given.y, score: null, reliable: true };
+  const found = findCell(img);
+  if (strict && !found.reliable) fail(cellDoubt(found));
+  return found;
 }
 
 export function parseCell(text) {
@@ -433,8 +501,12 @@ export function parseCell(text) {
 }
 
 export function extractPalette(src, count, { cell } = {}) {
-  const img = thresholdAlpha(src);
-  const found = cellOf(img, cell);
+  let img = thresholdAlpha(src);
+  const rect = usedRect(img);
+  if (!rect) fail('보이는 화소가 없어 팔레트를 못 뽑습니다');
+  img = crop(img, rect);
+  // 팔레트는 칸이 조금 어긋나도 색이 거의 같게 나온다. 못 믿는 값이어도 멈추지 않고 부르는 쪽이 알리게 돌려준다
+  const found = cellOf(img, cell, false);
   const grid = cellColors(img, gridLines(edgeProfile(img, 'x'), found.x), gridLines(edgeProfile(img, 'y'), found.y));
   const pixels = [];
   for (let i = 0; i < grid.data.length; i += 4) {
@@ -449,13 +521,13 @@ export function prepImage(src, { kind, palette = null, cell = null }) {
   let found;
   if (kind.mode === 'cover') {
     // 칸이 정사각형이 아니어서 상자의 비율은 칸 수로 맞춘다. 칸 크기는 자르기 전의 그림 전체에서 잰다
-    found = cellOf(img, cell);
+    found = cellOf(img, cell, true);
     img = crop(img, coverRect(img.width, img.height, kind.width * found.x, kind.height * found.y));
   } else {
     const rect = usedRect(img);
     if (!rect) fail('원본에 보이는 화소가 없습니다');
     img = crop(img, rect);
-    found = cellOf(img, cell);
+    found = cellOf(img, cell, true);
   }
   const xs = gridLines(edgeProfile(img, 'x'), found.x);
   const ys = gridLines(edgeProfile(img, 'y'), found.y);

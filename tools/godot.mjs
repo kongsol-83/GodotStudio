@@ -15,7 +15,7 @@ import {
   uvPaths,
 } from './lib/godot.mjs';
 import { steamMcpPaths, writeMcpConfig } from './lib/mcp.mjs';
-import { openGodotAi, toolText, waitForEditor } from './lib/mcpclient.mjs';
+import { openGodotAi, scriptGuard, sessionIdFor, toolText, waitForEditor } from './lib/mcpclient.mjs';
 import { download, fileHash, getJson, getText } from './lib/net.mjs';
 import { launchDetached, run } from './lib/proc.mjs';
 import { requireProject } from './lib/project.mjs';
@@ -207,11 +207,14 @@ async function mcpPing(_, flags) {
 }
 
 async function mcpCall([name], flags) {
-  if (!name) fail('사용법: node tools/godot.mjs mcp-call <도구> --args <json 파일>');
+  if (!name) fail('사용법: node tools/godot.mjs mcp-call <도구> --args <json 파일> [--slug <slug>]');
   const args = flags.args ? JSON.parse(readFileSync(flags.args, 'utf8')) : {};
   const session = await openGodotAi();
   try {
+    if (flags.slug) args.session_id = await sessionIdFor(session, String(flags.slug));
+    const restore = flags.slug ? scriptGuard(String(flags.slug), name) : () => [];
     const result = await session.callTool(name, args, Number(flags.timeout ?? 120) * 1000);
+    restore();
     emit(result);
     return result.isError ? 1 : 0;
   } finally {
@@ -255,6 +258,6 @@ await main(
   editor-stop <slug>    에디터를 닫는다
   editor-status <slug>  에디터가 떠 있는지
   mcp-ping              godot-ai 에 붙어 도구 목록과 에디터 상태를 본다
-  mcp-call <도구> --args <파일>  godot-ai 도구 하나를 부른다
+  mcp-call <도구> --args <파일> [--slug <slug>]  godot-ai 도구 하나를 부른다. --slug 를 주면 그 게임의 에디터로만 보낸다(에디터가 여럿일 때)
   run <slug> [인자...]   게임을 실행한다`,
 );

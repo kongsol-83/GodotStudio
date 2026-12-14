@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-const SKIP_DIRS = new Set(['.godot', 'addons', 'core', '.import']);
+const SKIP_DIRS = new Set(['.godot', 'addons', 'core', 'tests', '.import']);
 const ALLOWED_NUMBERS = new Set(['0', '1', '2', '3', '-1', '0.0', '1.0', '2.0', '0.5', '-1.0']);
 const UI_PROPS = /\.(text|tooltip_text|placeholder_text|title)\s*=\s*"[^"]/;
 const HANGUL = /[\u3131-\uD79D]/;
@@ -122,5 +122,29 @@ export function lintProject(gameDir) {
   const issues = [];
   for (const f of gdFiles(gameDir)) issues.push(...lintGd(readFileSync(f, 'utf8'), rel(f)));
   for (const f of sceneFiles(gameDir)) issues.push(...lintScene(readFileSync(f, 'utf8'), rel(f)));
+  return issues;
+}
+
+export function checkSceneRefs(gameDir) {
+  const rel = (f) => path.relative(gameDir, f).split(path.sep).join('/');
+  const issues = [];
+  const files = walk(gameDir, ['.tscn', '.tres'], [], gameDir);
+  for (const f of files) {
+    const text = readFileSync(f, 'utf8');
+    text.split(/\r?\n/).forEach((line, idx) => {
+      const m = line.match(/\bpath="(res:\/\/[^"]+)"/);
+      if (!m) return;
+      const resPath = m[1];
+      const disk = path.join(gameDir, resPath.slice('res://'.length));
+      if (!existsSync(disk)) {
+        issues.push({
+          file: rel(f),
+          line: idx + 1,
+          rule: 'broken-res-ref',
+          message: `존재하지 않는 리소스 참조 ${resPath}`,
+        });
+      }
+    });
+  }
   return issues;
 }

@@ -6,5 +6,5 @@ import { validateStudio } from './lib/validate.mjs';
 
 const { errors, report } = validateStudio(ROOT, loadConfig());
 for (const e of errors) log(e);
-emit({ ok: errors.length === 0, errors, unusedRoles: report.unusedRoles, devTools: report.devTools });
+emit({ ok: errors.length === 0, errors, ...report });
 process.exit(errors.length ? 1 : 0);

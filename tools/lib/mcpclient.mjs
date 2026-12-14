@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { loadConfig } from './config.mjs';
@@ -111,6 +111,51 @@ export async function openGodotAi({ timeoutMs = 120000 } = {}) {
   );
   session.notify('notifications/initialized');
   return session;
+}
+
+// 에디터가 여럿 떠 있으면 서버의 활성 세션은 하나뿐이다. 호출마다 session_id 를 실어 그 게임의 에디터로만 보낸다
+export async function sessionIdFor(session, slug) {
+  const text = toolText(await session.callTool('session_manage', { op: 'list' }, 30000));
+  let sessions = [];
+  try {
+    sessions = JSON.parse(text).sessions ?? [];
+  } catch {
+    sessions = [];
+  }
+  const want = `/projects/${slug}/game`.toLowerCase();
+  const found = sessions.filter((s) => String(s.project_path ?? '').replace(/\\/g, '/').toLowerCase().replace(/\/$/, '').endsWith(want));
+  if (found.length !== 1) {
+    const seen = sessions.map((s) => s.project_path).join(', ') || '없음';
+    throw new Error(`${slug} 의 에디터 세션을 찾지 못했습니다(연결된 에디터: ${seen}). node tools/godot.mjs editor ${slug}`);
+  }
+  return found[0].session_id;
+}
+
+// 에디터는 씬을 저장할 때 스크립트 편집기에 열린 스크립트도 같이 쓴다. 파일 도구로 고친 뒤 에디터가 다시 읽지 않은 스크립트는 옛 내용으로 덮인다.
+// 스크립트를 고치는 도구가 아닌 호출 앞에서 .gd 를 읽어 두고, 호출 뒤에 달라진 것을 되돌린다
+export function scriptGuard(slug, tool) {
+  if (/^(script_|filesystem_)/.test(tool)) return () => [];
+  const dir = path.resolve('projects', slug, 'game');
+  const snap = new Map();
+  const walk = (d) => {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'addons') continue;
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.gd')) snap.set(full, readFileSync(full));
+    }
+  };
+  if (existsSync(dir)) walk(dir);
+  return () => {
+    const restored = [];
+    for (const [full, raw] of snap) {
+      if (!existsSync(full) || readFileSync(full).equals(raw)) continue;
+      writeFileSync(full, raw);
+      restored.push(path.relative(dir, full).split(path.sep).join('/'));
+    }
+    if (restored.length > 0) console.error(`에디터가 ${tool} 중에 옛 내용으로 덮어쓴 스크립트를 되돌렸습니다: ${restored.join(', ')}`);
+    return restored;
+  };
 }
 
 export function toolText(result) {

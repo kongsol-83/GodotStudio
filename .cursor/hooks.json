@@ -5,14 +5,7 @@
       { "command": "node .cursor/hooks/allow-tools.mjs" }
     ],
     "preToolUse": [
-      { "command": "node .cursor/hooks/guard-scene-files.mjs" },
-      { "command": "node .cursor/hooks/no-questions-in-run.mjs" }
-    ],
-    "stop": [
-      { "command": "node .cursor/hooks/continue-run.mjs", "loop_limit": null }
-    ],
-    "subagentStop": [
-      { "command": "node .cursor/hooks/require-handoff.mjs" }
+      { "command": "node .cursor/hooks/guard-scene-files.mjs" }
     ]
   }
 }

@@ -37,23 +37,13 @@ async function list([slug, table]) {
   emit(t.kind === 'values' ? t.keys.map((k) => values.get(k)) : t.rows);
 }
 
-export function affectedUnits(p, keys) {
-  if (!existsSync(p.units)) return [];
-  const out = [];
-  for (const f of readdirSync(p.units).filter((x) => x.endsWith('.md'))) {
-    const text = readFileSync(path.join(p.units, f), 'utf8');
-    if (keys.some((k) => text.includes(k))) out.push(f.slice(0, -3));
-  }
-  return out;
-}
-
 async function set([slug, key, value], flags) {
   if (value === undefined) fail('사용법: npm run data -- set <slug> <key> <value>   # 으로 시작하는 값은 "#ff0000" 처럼 큰따옴표로 감싸세요. 감싸지 않으면 PowerShell 이 주석으로 읽어 값이 빠집니다');
   const p = requireProject(slug);
   const r = setValue(p.data, key, value, { source: flags.source ?? 'tune', logFile: p.tuningLog });
   if (!r.ok) fail(r.error);
   const { issues } = validateProject(p);
-  emit({ ...r, affectedUnits: affectedUnits(p, [key]), issues });
+  emit({ ...r, issues });
   return issues.length ? 1 : 0;
 }
 
@@ -83,13 +73,12 @@ async function fixImports([slug]) {
 
 if (isMain(import.meta.url)) {
   await main(
-    { validate, get, list, set, 'new-table': newTable, 'fix-imports': fixImports, affected: async ([slug, ...keys]) => emit(affectedUnits(requireProject(slug), keys)) },
+    { validate, get, list, set, 'new-table': newTable, 'fix-imports': fixImports },
     `사용법: npm run data -- <명령> <slug> ...
   validate <slug>                   스키마, 범위, 참조, keep 임포트, 코드가 부르는 키 검사
   list <slug> [표]                  표 목록 또는 표 내용
   get <slug> <key>                  값 하나
   set <slug> <key> <value>          값 변경(튠 레인). 검증하고 튜닝 이력에 남긴다
-  affected <slug> <key...>          키를 조정값으로 선언한 유닛
   new-table <slug> <이름> [--kind values|rows] [--columns a,b]
   fix-imports <slug>                모든 CSV 에 keep 임포트 설정`,
   );

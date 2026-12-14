@@ -11,11 +11,11 @@ export const NODE_E_HINT =
   'node -e "..." 안에는 작은따옴표만 쓰는 한 줄 코드를 넣거나, scratch/<이름>.mjs 를 편집 도구로 만들어 node scratch/<이름>.mjs 로 실행하세요.';
 
 export const REMOVE_HINT =
-  '실행 구간에서는 projects, tools, templates, .cursor, .cache, .git 아래와 저장소 루트를 셸로 지우지 않습니다. ' +
-  '파일 하나면 편집 도구의 삭제를 쓰세요. 폴더를 지워야 하면 지우지 말고 이유를 decisions.md 에 남기세요.';
+  '보호 폴더(.git, .agents, .cursor, .cache, tools, templates, projects)를 셸로 지우지 마세요. ' +
+  '단일 파일 삭제는 편집 도구를 사용하세요.';
 
 const RM_CMD = /^(Remove-Item|rm|del|ri|rmdir|rd|erase)$/i;
-const RM_PROTECTED = new Set(['.git', '.cursor', '.cache', 'node_modules', 'tools', 'templates', 'projects', '.', '*']);
+const RM_PROTECTED = new Set(['.git', '.agents', '.cursor', '.cache', 'node_modules', 'tools', 'templates', 'projects', '.', '*']);
 
 function slash(p) {
   return String(p).replace(/\\/g, '/').replace(/\/+$/, '');

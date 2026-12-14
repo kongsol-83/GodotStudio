@@ -4,6 +4,8 @@ import zlib from 'node:zlib';
 
 import {
   cellColors,
+  cellDoubt,
+  commonRun,
   coverRect,
   crop,
   edgeProfile,
@@ -213,6 +215,45 @@ test('소수 크기의 칸을 축마다 찾는다', () => {
   assert.ok(Math.abs(soft.y - 5.57) < 0.08, `번진 세로 ${soft.y}`);
   const wide = findCell(render(logicalGrid(24, 20, 11), 8, 8));
   assert.ok(Math.abs(wide.x - 8) < 0.1 && Math.abs(wide.y - 8) < 0.1, `정수 칸 ${wide.x} ${wide.y}`);
+});
+
+test('두 축이 5% 넘게 갈리면 한 값으로 맞춰 그림의 비율을 지킨다', () => {
+  const grid = logicalGrid(30, 24, 17);
+  const src = blur(render(grid, 8, 8.7));
+  const found = findCell(src);
+  assert.equal(found.reliable, true);
+  assert.equal(found.x, found.y);
+  assert.ok(Math.abs(found.x - Math.sqrt(8 * 8.7)) < 0.1, `칸 ${found.x}`);
+  assert.deepEqual([found.measured.x, found.measured.y].map(Math.round), [8, 9]);
+  const result = prepImage(src, { kind: { width: 64, height: 64, mode: 'sprite', anchor: 'center' }, palette: PALETTE });
+  assertSameGrid(result.image, grid);
+});
+
+test('반쪽마다 칸이 다르게 나오면 후보를 내고 멈춘다', () => {
+  const top = render(logicalGrid(30, 10, 31), 6, 6);
+  const bottom = render(logicalGrid(20, 7, 32), 9, 9);
+  const src = makeImage(180, top.height + bottom.height);
+  src.data.set(top.data, 0);
+  src.data.set(bottom.data, top.data.length);
+  const found = findCell(src);
+  assert.equal(found.reliable, false);
+  assert.ok(found.candidates.length >= 2);
+  assert.ok(found.candidates.some((v) => Math.abs(v - 6) < 0.3) && found.candidates.some((v) => Math.abs(v - 9) < 0.3), `후보 ${found.candidates}`);
+  assert.match(cellDoubt(found), /칸 크기를 믿을 만하게 못 찾았습니다.*--cell <화소> 로 주세요\. 후보: /);
+  const kind = { width: 64, height: 64, mode: 'sprite', anchor: 'center' };
+  assert.throws(() => prepImage(src, { kind }), /칸 크기를 믿을 만하게 못 찾았습니다/);
+  assert.throws(() => prepImage(src, { kind: { ...kind, mode: 'cover' } }), /칸 크기를 믿을 만하게 못 찾았습니다/);
+  assert.deepEqual(prepImage(src, { kind, cell: parseCell('6') }).cell, { x: 6, y: 6 });
+  const palette = extractPalette(src, 4);
+  assert.equal(palette.cell.reliable, false);
+  assert.ok(palette.colors.length > 0);
+});
+
+test('가장 흔한 선 굵기를 낸다', () => {
+  const img = makeImage(120, 40);
+  for (let y = 0; y < 40; y++) for (let x = 0; x < 120; x++) setPixel(img, x, y, x % 30 < 14 ? [26, 22, 38] : [246, 215, 168]);
+  assert.ok([14, 15, 16].includes(commonRun(img, 'x')));
+  assert.equal(commonRun(img, 'y'), null);
 });
 
 test('색이 한 가지면 칸을 못 찾았다고 알린다', () => {

@@ -25,23 +25,14 @@
   },
   "launch": {
     "fixedFps": 60,
-    "bootFrames": 120,
+    "bootFrames": 240,
     "windowPosition": "-4000,-4000"
   },
-  "release": {
-    "budgetMB": 300
+  "budgets": {
+    "agentsMdMaxChars": 6000,
+    "skillMaxChars": 7500,
+    "skillListingMaxChars": 4500
   },
-  "roster": [
-    { "specialty": "game-design", "role": "gds-game-director", "director": true },
-    { "specialty": "architecture", "role": "gds-tech-director", "director": true },
-    { "specialty": "gameplay", "role": "gds-gameplay-programmer" },
-    { "specialty": "ui", "role": "gds-ui-programmer" },
-    { "specialty": "content", "role": "gds-content-designer" },
-    { "specialty": "tech-art", "role": "gds-tech-artist" },
-    { "specialty": "asset-art", "role": "gds-asset-artist" },
-    { "specialty": "audio", "role": "gds-audio-designer" },
-    { "specialty": "release", "role": "gds-release-engineer" }
-  ],
   "paid": {
     "image": { "provider": "openai", "model": "gpt-image-2.6-sunburst", "envKey": "OPENAI_API_KEY", "quality": "medium", "estimatedCostPerImage": 0.07 },
     "audio": { "provider": "none" }
