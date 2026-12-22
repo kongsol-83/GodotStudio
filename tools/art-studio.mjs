@@ -37,14 +37,19 @@ function openBrowser(url) {
 async function serve([slug], flags) {
   const p = requireProject(slug);
   const port = Number(flags.port ?? 4317);
-  const password = flags['no-auth'] ? '' : String(process.env.ART_STUDIO_PASSWORD ?? '').trim();
+  const envPw = String(process.env.ART_STUDIO_PASSWORD ?? '').trim();
+  const password = flags['require-auth'] ? envPw : '';
   const app = createArtStudioServer(p, { port, enableWatcher: true, password });
   const info = await app.listen();
   const c = app.getContract();
   const ase = detectAseprite(loadManifest(p).settings.asepritePath);
   log(`Art Studio 가동됨: ${info.url}`);
   log(`프로젝트: ${c.title} (${c.slots.length} 슬롯 / ${c.totalAssets} 에셋 / ${c.palette.length}색 팔레트)`);
-  log(`인증 잠금: ${password ? '활성 (ART_STUDIO_PASSWORD)' : '비활성 (.env 미설정)'}`);
+  log(
+    password
+      ? '인증 잠금: 활성 (--require-auth)'
+      : `로컬 자동 접속: 활성 (127.0.0.1 전용${envPw ? ' · .env 비밀번호는 라이브 publish 암호화 전용' : ''})`,
+  );
   log(`Aseprite: ${ase.installed ? ase.path : '미감지 (순수 JS .aseprite 파서 + PNG 드롭 모드로 동작)'}`);
   log('종료하려면 Ctrl+C 를 누르세요.');
   if (!flags['no-open']) openBrowser(info.url);
@@ -207,7 +212,7 @@ await main(
     remote,
   },
   `사용법: npm run art-studio -- <명령> <slug> ...
-  serve <slug> [--port 4317] [--no-open] [--no-auth]             웹 아트 스튜디오 + Aseprite 저장 감시기 실행
+  serve <slug> [--port 4317] [--no-open] [--require-auth]        웹 아트 스튜디오 실행(로컬 127.0.0.1은 자동 접속, --require-auth 시 잠금)
   status <slug>                                                  슬롯·카테고리·잠금·Aseprite 현황 조회
   init <slug> [--slot <id>] [--overwrite]                        가드레일 .aseprite 템플릿 생성(_REF_ORIGINAL + 팔레트 내장)
   compile <slug> <slotId> [--file <ase>] [--fix-alpha] [--fix-palette] [--stage-only] [--dry-run]   검수 및 컴파일

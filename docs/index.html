@@ -103,9 +103,9 @@
         <div class="sim-layout">
           <div class="sim-controls">
             <h2>👒 까마귀 악세서리 실시간 착장 시뮬레이터</h2>
-            <p class="muted">실제 <code>crow_looks.csv</code> 앵커 좌표(<code>head/neck/feet</code>)로 36종 꾸밈을 동작 프레임 위에 정확히 합성해 확인합니다.</p>
+            <p class="muted">기본 형태(<code>아기 네온 까마귀 · evo_01_crow</code>) 및 진화체 프레임 위에 악세서리를 합성해 확인합니다.</p>
             <label class="field">
-              <span>까마귀 동작 (Look)</span>
+              <span>까마귀 형태 (기본: evo_01_crow)</span>
               <select id="simCrowLook"></select>
             </label>
             <label class="field">
@@ -289,6 +289,7 @@
         <span>접속 비밀번호 (ART_STUDIO_PASSWORD)</span>
         <input type="password" id="authPasswordInput" autocomplete="current-password" placeholder="비밀번호 입력..." required />
       </label>
+      <label class="check"><input type="checkbox" id="authRemember" checked /> 이 기기에서 다음 방문 시 자동 접속</label>
       <div class="auth-error hidden" id="authError"></div>
       <button type="submit" class="btn btn-accent auth-submit" id="authSubmitBtn">🔓 잠금 해제</button>
       <div class="auth-foot" id="authFoot">AES-256-GCM 암호화 보호 중 · 올바른 비밀번호 없이는 리소스를 복호화할 수 없습니다</div>

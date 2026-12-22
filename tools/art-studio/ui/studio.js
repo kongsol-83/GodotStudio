@@ -242,7 +242,30 @@ function hideAuthGate() {
   $('#btnLogout').classList.toggle('hidden', !app.authRequired);
 }
 
-async function unlockStaticEncrypted(password) {
+function loadSavedAuthPassword() {
+  try {
+    return sessionStorage.getItem(authSessionKey()) || localStorage.getItem(authSessionKey());
+  } catch {
+    return null;
+  }
+}
+
+function saveAuthPassword(password, remember) {
+  try {
+    sessionStorage.setItem(authSessionKey(), password);
+    if (remember) localStorage.setItem(authSessionKey(), password);
+    else localStorage.removeItem(authSessionKey());
+  } catch {}
+}
+
+function clearSavedAuthPassword() {
+  try {
+    sessionStorage.removeItem(authSessionKey());
+    localStorage.removeItem(authSessionKey());
+  } catch {}
+}
+
+async function unlockStaticEncrypted(password, remember = true) {
   const auth = app.authMeta;
   const key = await deriveAesKeyBrowser(password, auth.salt, auth.iterations);
   const res = await fetch('./data/state.enc', { cache: 'no-store' });
@@ -253,12 +276,12 @@ async function unlockStaticEncrypted(password) {
   app.baseState = stateJson;
   app.staticSlotOverrides = loadStaticLocalOverrides(app.baseState.slug);
   recomputeStaticState();
-  try { sessionStorage.setItem(authSessionKey(), password); } catch {}
+  saveAuthPassword(password, remember);
 }
 
 async function doLogout() {
   if (app.staticMode) {
-    try { sessionStorage.removeItem(authSessionKey()); } catch {}
+    clearSavedAuthPassword();
     for (const url of app.decryptedBlobUrls.values()) {
       try { URL.revokeObjectURL(url); } catch {}
     }
@@ -352,15 +375,15 @@ async function detectAndBoot() {
     app.staticEncrypted = true;
     app.authRequired = true;
     app.authMeta = authMeta;
-    const saved = (() => { try { return sessionStorage.getItem(authSessionKey()); } catch { return null; } })();
+    const saved = loadSavedAuthPassword();
     if (saved) {
       try {
-        await unlockStaticEncrypted(saved);
+        await unlockStaticEncrypted(saved, Boolean(localStorage.getItem(authSessionKey())));
         hideAuthGate();
         renderAll();
         return;
       } catch {
-        try { sessionStorage.removeItem(authSessionKey()); } catch {}
+        clearSavedAuthPassword();
       }
     }
     showAuthGate({
@@ -1155,7 +1178,7 @@ function populateSimulators() {
 
   const { wears, crowLooks, buyerPacks } = app.state.simulator;
   const lookSel = $('#simCrowLook');
-  lookSel.innerHTML = crowLooks.map((l) => `<option value="${l.look}">${l.look} (${l.frames.length}F)</option>`).join('');
+  lookSel.innerHTML = crowLooks.map((l) => `<option value="${l.look}">${l.label || l.look} (${l.frames.length}F)</option>`).join('');
 
   const fillWear = (sel, slotName) => {
     const list = wears.filter((w) => w.slot === slotName);
@@ -1230,8 +1253,9 @@ async function drawCrowWearSim() {
   const neckImg = neckId ? await loadAssetImage(neckId, 'live') : null;
   const feetImg = feetId ? await loadAssetImage(feetId, 'live') : null;
 
-  const padTop = 8;
-  const scale = 6;
+  const isHi = look.width >= 40;
+  const padTop = isHi ? 12 : 8;
+  const scale = isHi ? 3 : 6;
   const cw = look.width * scale;
   const ch = (look.height + padTop) * scale;
 
@@ -1456,7 +1480,8 @@ function initEvents() {
     btn.textContent = '검증 중...';
     try {
       if (app.staticMode && app.staticEncrypted) {
-        await unlockStaticEncrypted(pw);
+        const remember = Boolean($('#authRemember')?.checked);
+        await unlockStaticEncrypted(pw, remember);
         hideAuthGate();
         renderAll();
         toast('암호화 잠금이 해제되었습니다!', 'success');
