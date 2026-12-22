@@ -193,13 +193,15 @@ test('zip codec round-trips UTF-8 paths and binary buffers with CRC verification
   assert.equal(entries[1].data.toString('utf8'), 'hello');
 });
 
-test('crow-hoard contract covers all 422 assets with unique slot IDs and zero misc orphans', () => {
+test('crow-hoard contract covers all 372 assets with evo_01_crow first and zero legacy crow_looks or misc orphans', () => {
   const p = requireProject('crow-hoard');
   const c = loadContract(p);
-  assert.equal(c.totalAssets, 422);
+  assert.equal(c.totalAssets, 372);
   assert.equal(c.palette.length, 38);
   assert.equal(c.slotsById.size, c.slots.length, 'all slot IDs must be unique');
   assert.equal(c.slots.filter((s) => s.category === 'misc').length, 0, 'zero misc orphans in crow-hoard');
+  assert.equal(c.slots.filter((s) => s.category === 'crow_looks').length, 0, 'legacy 24x24 crow_looks must be removed');
+  assert.equal(c.slots[0]?.id, 'evo_evo_01_crow', 'default first slot must be evo_01_crow');
 
   const covered = new Set(c.slots.flatMap((s) => s.assetIds));
   assert.equal(covered.size, c.totalAssets, 'every single PNG in assets.csv must belong to a slot');

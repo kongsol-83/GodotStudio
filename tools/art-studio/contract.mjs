@@ -477,15 +477,43 @@ export function loadContract(project) {
     assetId: r.asset,
   }));
 
-  const crowLooks = slots
+  const anchorLooks = slots
     .filter((s) => s.format === 'multiframe_anchors')
     .map((s) => ({
       slotId: s.id,
       look: s.look,
+      label: s.label,
       width: s.canvas.width,
       height: s.canvas.height,
       frames: s.frames,
     }));
+
+  const crowLooks = anchorLooks.length > 0
+    ? anchorLooks
+    : slots
+        .filter((s) => s.format === 'evolution_set')
+        .map((s) => {
+          const cx = Math.floor(s.canvas.width / 2);
+          const isBaby = s.evolutionId === 'evo_01_crow' || s.evolutionId === 'evo_02_chip';
+          const defaultAnchors = {
+            head: { x: cx, y: isBaby ? 20 : 8 },
+            neck: { x: cx, y: isBaby ? 33 : 24 },
+            feet: { x: cx, y: s.canvas.height - 1 },
+            hold: { x: -1, y: -1 },
+          };
+          return {
+            slotId: s.id,
+            look: s.evolutionId || s.id,
+            label: s.label,
+            width: s.canvas.width,
+            height: s.canvas.height,
+            frames: (s.frames ?? []).map((f) => ({
+              assetId: f.assetId,
+              tag: f.tag,
+              anchors: defaultAnchors,
+            })),
+          };
+        });
 
   const buyerPacks = [];
   const packNames = [...new Set(slots.filter((s) => s.pack).map((s) => s.pack))];
