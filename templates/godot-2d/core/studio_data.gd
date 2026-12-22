@@ -1,6 +1,7 @@
 extends Node
 
 signal changed(keys: PackedStringArray)
+signal assets_reloaded(asset_ids: PackedStringArray)
 signal warned(message: String)
 
 const VALUE_COLUMNS := ["key", "value", "type", "min", "max", "step", "desc"]
@@ -15,6 +16,10 @@ var _values := {}
 var _meta := {}
 var _tables := {}
 var _mtimes := {}
+var _live_textures := {}
+var _art_reload_path := ""
+var _art_reload_mtime := -1
+var _art_override_dir := ""
 var _poll_left := 0.0
 var _poll_interval := 0.5
 
@@ -24,9 +29,33 @@ func _ready() -> void:
 	data_dir = _resolve_dir()
 	locale = str(ProjectSettings.get_setting("studio/locale", "ko"))
 	hot_reload = bool(ProjectSettings.get_setting("studio/hot_reload", true)) and not OS.has_feature("studio_release")
+	_init_art_hot_reload()
 	reload_all()
 	if has("studio.hot_reload_interval"):
 		_poll_interval = num("studio.hot_reload_interval")
+
+
+func _init_art_hot_reload() -> void:
+	if not hot_reload:
+		return
+	var studio_dir := studio_root_dir()
+	if studio_dir != "":
+		_art_reload_path = studio_dir.path_join("art-reload.json")
+		if FileAccess.file_exists(_art_reload_path):
+			_art_reload_mtime = FileAccess.get_modified_time(_art_reload_path)
+	if OS.has_feature("template"):
+		var beside := OS.get_executable_path().get_base_dir().path_join("art-override")
+		if DirAccess.dir_exists_absolute(beside):
+			_art_override_dir = beside
+
+
+func studio_root_dir() -> String:
+	if OS.has_feature("template"):
+		var beside := OS.get_executable_path().get_base_dir().path_join(".studio")
+		if DirAccess.dir_exists_absolute(beside):
+			return beside
+		return OS.get_executable_path().get_base_dir()
+	return ProjectSettings.globalize_path("res://").path_join("../.studio").simplify_path()
 
 
 func _resolve_dir() -> String:
@@ -44,10 +73,31 @@ func _process(delta: float) -> void:
 	if _poll_left > 0.0:
 		return
 	_poll_left = _poll_interval
+	_poll_art_reload()
 	for file in _list_tables():
 		if FileAccess.get_modified_time(file) != int(_mtimes.get(file, -1)):
 			reload_all()
 			return
+
+
+func _poll_art_reload() -> void:
+	if _art_reload_path == "" or not FileAccess.file_exists(_art_reload_path):
+		return
+	var mt := FileAccess.get_modified_time(_art_reload_path)
+	if mt == _art_reload_mtime:
+		return
+	_art_reload_mtime = mt
+	var raw := FileAccess.get_file_as_string(_art_reload_path)
+	var parsed: Variant = JSON.parse_string(raw)
+	var ids: PackedStringArray = []
+	if parsed is Dictionary:
+		var list: Variant = (parsed as Dictionary).get("assets", [])
+		if list is Array:
+			for item in list:
+				var s := str(item).strip_edges()
+				if s != "":
+					ids.append(s)
+	reload_assets(ids)
 
 
 func _list_tables() -> PackedStringArray:
@@ -309,7 +359,65 @@ func asset_path(id: String) -> String:
 	return str(_tables.get("assets", {}).get("index", {}).get(id, {}).get("path", ""))
 
 
+func _asset_disk_path(id: String) -> String:
+	if _art_override_dir != "":
+		var ov := _art_override_dir.path_join(id + ".png")
+		if FileAccess.file_exists(ov):
+			return ov
+	var path := asset_path(id)
+	if path == "" or not path.ends_with(".png"):
+		return ""
+	if OS.has_feature("template") and path.begins_with("res://"):
+		return ""
+	var abs_path := ProjectSettings.globalize_path(path)
+	return abs_path if FileAccess.file_exists(abs_path) else ""
+
+
+func reload_assets(asset_ids: PackedStringArray = PackedStringArray()) -> PackedStringArray:
+	if not hot_reload:
+		return PackedStringArray()
+	var targets: PackedStringArray = asset_ids
+	if targets.is_empty():
+		for k in _live_textures:
+			targets.append(str(k))
+	var reloaded: PackedStringArray = []
+	var changed_keys: PackedStringArray = []
+	for id in targets:
+		var disk := _asset_disk_path(id)
+		if disk == "":
+			continue
+		var img := Image.load_from_file(disk)
+		if img == null or img.is_empty():
+			continue
+		if _live_textures.has(id) and _live_textures[id] is ImageTexture:
+			var existing := _live_textures[id] as ImageTexture
+			if existing.get_size() == Vector2(img.get_size()) and existing.get_format() == img.get_format():
+				existing.update(img)
+			else:
+				_live_textures[id] = ImageTexture.create_from_image(img)
+		else:
+			_live_textures[id] = ImageTexture.create_from_image(img)
+		reloaded.append(id)
+		changed_keys.append("asset:" + id)
+	if not reloaded.is_empty():
+		changed_keys.append("assets")
+		assets_reloaded.emit(reloaded)
+		changed.emit(changed_keys)
+	return reloaded
+
+
 func asset(id: String) -> Resource:
+	if hot_reload:
+		if _live_textures.has(id):
+			return _live_textures[id] as Resource
+		if _art_override_dir != "":
+			var ov := _art_override_dir.path_join(id + ".png")
+			if FileAccess.file_exists(ov):
+				var img := Image.load_from_file(ov)
+				if img != null and not img.is_empty():
+					var tex := ImageTexture.create_from_image(img)
+					_live_textures[id] = tex
+					return tex
 	var path := asset_path(id)
 	if path == "" or not ResourceLoader.exists(path):
 		return null

@@ -19,6 +19,7 @@
     "checkpoint": "node tools/checkpoint.mjs",
     "spend": "node tools/spend.mjs",
     "art": "node tools/art.mjs",
+    "art-studio": "node tools/art-studio.mjs",
     "audio": "node tools/audio.mjs",
     "export": "node tools/export.mjs",
     "validate": "node tools/validate.mjs",

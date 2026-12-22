@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import path from 'node:path';
 
 import { estimateCost, keepGenerated, prepOrigin, registerAsset, spend } from './lib/assets.mjs';
+import { isArtistLocked } from './art-studio/state.mjs';
 import { emit, fail, log, main } from './lib/cli.mjs';
 import { loadConfig } from './lib/config.mjs';
 import { parseCsv } from './lib/csv.mjs';
@@ -98,6 +99,8 @@ async function pick([slug, file]) {
 async function gen([slug, id], flags) {
   const p = requireProject(slug);
   if (!/^[a-z][a-z0-9_]*$/.test(id ?? '')) fail('에셋 ID 는 소문자, 숫자, _ 만 씁니다');
+  const lock = isArtistLocked(p.root, id);
+  if (lock && !flags['force-locked']) fail(`에셋 "${id}" 은(는) Art Studio 에서 아티스트 승인 잠금(${lock.slotId}) 상태입니다. 덮어쓰려면 --force-locked 를 붙이세요`);
   const anchor = anchorPath(p);
   if (!existsSync(anchor) && !flags['no-anchor']) fail('스타일 기준 이미지가 없습니다. 변경분 인터뷰에서 CD 가 고른 뒤 만듭니다(npm run art -- style / pick)');
   const prompt = readPrompt(flags);
@@ -224,6 +227,8 @@ function runPrep(p, plan, bytes, origin, before = () => {}) {
 
 async function prep([slug, id], flags) {
   const p = requireProject(slug);
+  const lock = isArtistLocked(p.root, id);
+  if (lock && !flags['force-locked']) fail(`에셋 "${id}" 은(는) Art Studio 에서 아티스트 승인 잠금(${lock.slotId}) 상태입니다. 덮어쓰려면 --force-locked 를 붙이세요`);
   const plan = prepPlan(p, id, flags);
   const { files } = plan;
   if (flags.src !== undefined && typeof flags.src !== 'string') fail('--src <png> 에 파일 경로를 주세요');

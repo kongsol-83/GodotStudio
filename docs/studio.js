@@ -1,0 +1,1708 @@
+import {
+  autoFixRgbaBrowser,
+  decodeAsepriteBrowser,
+  decryptBufferBrowser,
+  deriveAesKeyBrowser,
+  encodeZipBrowser,
+  inspectRgbaBrowser,
+  pngBlobToRgba,
+  rgbaToDataUrl,
+  validateAndExtractAseBrowser,
+} from './browser-codec.js';
+
+const STATUS_META = {
+  draft: { label: '임시/AI', cls: 'badge-draft' },
+  todo: { label: '교체필요', cls: 'badge-todo' },
+  wip: { label: '작업중', cls: 'badge-wip' },
+  review: { label: '검수대기', cls: 'badge-review' },
+  approved: { label: '승인완료', cls: 'badge-approved' },
+  keep: { label: '유지', cls: 'badge-keep' },
+};
+
+const FORMAT_LABELS = {
+  single: '단일 PNG',
+  multiframe_anchors: '멀티프레임 + 앵커 CSV',
+  evolution_set: '진화 3프레임 (기본/깜빡/기쁨)',
+  layered_pack_layers: '멀티 레이어 포트레이트',
+  layered_pack_frames: '멀티 프레임 표정/포즈',
+  sheet_2row: '6프레임×2레이어 합본 시트',
+};
+
+const app = {
+  staticMode: false,
+  staticEncrypted: false,
+  authRequired: false,
+  authMeta: null,
+  cryptoKey: null,
+  decryptedBlobUrls: new Map(),
+  decryptInFlight: new Map(),
+  thumbObserver: null,
+  sse: null,
+  baseState: null,
+  state: null,
+  mode: 'director',
+  view: 'catalog',
+  category: 'all',
+  statusFilter: 'all',
+  search: '',
+  selectedSlotId: null,
+  checkedIds: new Set(),
+  cacheBust: Date.now(),
+
+  // Static-mode browser-local state (persisted metadata + live dropped replacements)
+  staticSlotOverrides: {},
+  liveAssetUrls: {},     // assetId -> dataURL
+  liveAssetRgba: {},     // assetId -> { width, height, data }
+  liveUploadedFiles: {}, // slotId -> { name, bytes: Uint8Array }
+
+  // Inspector render state
+  zoom: 4,
+  compareMode: 'single',
+  sliderVal: 50,
+  blinkToggle: false,
+  showGrid: false,
+  showGuides: true,
+  showAnchors: true,
+  playing: true,
+  frameIdx: 0,
+  sheetLayerMode: 'both',
+  activeAssetIdx: 0,
+  imgCache: new Map(),
+
+  simFrame: 0,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+function toast(msg, kind = 'info') {
+  const stack = $('#toastStack');
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 4500);
+}
+
+async function api(url, opts = {}) {
+  const cleanUrl = url.startsWith('/') ? `.${url}` : url;
+  const res = await fetch(cleanUrl, opts);
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) {
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res;
+}
+
+function storageKey(slug) {
+  return `godotstudio.artstudio.v1.${slug}`;
+}
+
+function loadStaticLocalOverrides(slug) {
+  try {
+    const raw = localStorage.getItem(storageKey(slug));
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStaticLocalOverrides(slug, data) {
+  try {
+    localStorage.setItem(storageKey(slug), JSON.stringify(data));
+  } catch {}
+}
+
+function recomputeStaticState() {
+  const base = app.baseState;
+  const slots = base.slots.map((slot) => {
+    const ov = app.staticSlotOverrides[slot.id] ?? {};
+    const mergedState = { ...slot.state, ...ov };
+    const hasOverrideImg = slot.assetIds.some((id) => Boolean(app.liveAssetUrls[id]));
+    return {
+      ...slot,
+      state: mergedState,
+      hasOriginal: slot.hasOriginal || hasOverrideImg,
+      hasStaged: hasOverrideImg,
+    };
+  });
+  const counts = { total: slots.length, draft: 0, todo: 0, wip: 0, review: 0, approved: 0, keep: 0, warned: 0, rejected: 0 };
+  for (const s of slots) {
+    counts[s.state.status] = (counts[s.state.status] ?? 0) + 1;
+    if (s.state.lastReport && !s.state.lastReport.ok) counts.rejected++;
+    else if (s.state.lastReport?.warnings?.length) counts.warned++;
+  }
+  app.state = { ...base, slots, counts };
+}
+
+function authSessionKey() {
+  return `godotstudio.artstudio.pw.${location.pathname}`;
+}
+
+async function fetchDecryptedBytes(relPath) {
+  const res = await fetch(relPath, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`리소스를 불러오지 못했습니다(${res.status}): ${relPath}`);
+  const ab = await res.arrayBuffer();
+  return decryptBufferBrowser(ab, app.cryptoKey);
+}
+
+async function resolveAssetSrc(assetId, variant = 'live', slotId = '') {
+  if (app.staticMode) {
+    if (variant !== 'original' && app.liveAssetUrls[assetId]) {
+      return app.liveAssetUrls[assetId];
+    }
+    if (app.staticEncrypted) {
+      const key = `asset:${assetId}`;
+      if (app.decryptedBlobUrls.has(key)) return app.decryptedBlobUrls.get(key);
+      if (app.decryptInFlight.has(key)) return app.decryptInFlight.get(key);
+      const p = (async () => {
+        try {
+          const plain = await fetchDecryptedBytes(`./assets/${encodeURIComponent(assetId)}.enc`);
+          const url = URL.createObjectURL(new Blob([plain], { type: 'image/png' }));
+          app.decryptedBlobUrls.set(key, url);
+          return url;
+        } catch {
+          return '';
+        } finally {
+          app.decryptInFlight.delete(key);
+        }
+      })();
+      app.decryptInFlight.set(key, p);
+      return p;
+    }
+    return `./assets/${encodeURIComponent(assetId)}.png`;
+  }
+  const q = new URLSearchParams({ variant, v: String(app.cacheBust) });
+  if (slotId) q.set('slotId', slotId);
+  return `./api/asset/${encodeURIComponent(assetId)}?${q.toString()}`;
+}
+
+function assetUrl(assetId, variant = 'live', slotId = '') {
+  if (app.staticMode && app.staticEncrypted) {
+    if (variant !== 'original' && app.liveAssetUrls[assetId]) return app.liveAssetUrls[assetId];
+    return app.decryptedBlobUrls.get(`asset:${assetId}`) ?? '';
+  }
+  if (app.staticMode) {
+    if (variant !== 'original' && app.liveAssetUrls[assetId]) return app.liveAssetUrls[assetId];
+    return `./assets/${encodeURIComponent(assetId)}.png`;
+  }
+  const q = new URLSearchParams({ variant, v: String(app.cacheBust) });
+  if (slotId) q.set('slotId', slotId);
+  return `./api/asset/${encodeURIComponent(assetId)}?${q.toString()}`;
+}
+
+async function loadAssetImage(assetId, variant = 'live', slotId = '') {
+  const src = await resolveAssetSrc(assetId, variant, slotId);
+  if (!src) return null;
+  return loadImg(src);
+}
+
+function asepriteDownloadUrl(slotId) {
+  if (app.staticMode) return `./templates/${encodeURIComponent(slotId)}.aseprite`;
+  return `./api/slot/${encodeURIComponent(slotId)}/aseprite`;
+}
+
+async function downloadSlotTemplate(slot) {
+  if (app.staticMode && app.staticEncrypted) {
+    try {
+      const plain = await fetchDecryptedBytes(`./templates/${encodeURIComponent(slot.id)}.enc`);
+      const blob = new Blob([plain], { type: 'application/octet-stream' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${slot.id}.aseprite`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast(`${slot.id}.aseprite 템플릿 복호화 다운로드 완료!`, 'success');
+    } catch (e) {
+      toast(`템플릿 다운로드 실패: ${e.message}`, 'error');
+    }
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = asepriteDownloadUrl(slot.id);
+  a.download = `${slot.id}.aseprite`;
+  a.click();
+}
+
+function showAuthGate({ title, subtitle, foot }) {
+  $('#authTitle').textContent = title || 'GodotStudio Art Studio';
+  $('#authSub').textContent = subtitle || '접속 비밀번호를 입력해 잠금을 해제하세요';
+  $('#authFoot').textContent = foot || '환경변수(ART_STUDIO_PASSWORD)로 보호 중입니다';
+  $('#authError').classList.add('hidden');
+  $('#authPasswordInput').value = '';
+  $('#authGate').classList.remove('hidden');
+  setTimeout(() => $('#authPasswordInput').focus(), 40);
+}
+
+function hideAuthGate() {
+  $('#authGate').classList.add('hidden');
+  $('#btnLogout').classList.toggle('hidden', !app.authRequired);
+}
+
+async function unlockStaticEncrypted(password) {
+  const auth = app.authMeta;
+  const key = await deriveAesKeyBrowser(password, auth.salt, auth.iterations);
+  const res = await fetch('./data/state.enc', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`암호화된 상태 파일을 찾을 수 없습니다(${res.status})`);
+  const plainBytes = await decryptBufferBrowser(await res.arrayBuffer(), key);
+  const stateJson = JSON.parse(new TextDecoder('utf-8').decode(plainBytes));
+  app.cryptoKey = key;
+  app.baseState = stateJson;
+  app.staticSlotOverrides = loadStaticLocalOverrides(app.baseState.slug);
+  recomputeStaticState();
+  try { sessionStorage.setItem(authSessionKey(), password); } catch {}
+}
+
+async function doLogout() {
+  if (app.staticMode) {
+    try { sessionStorage.removeItem(authSessionKey()); } catch {}
+    for (const url of app.decryptedBlobUrls.values()) {
+      try { URL.revokeObjectURL(url); } catch {}
+    }
+    app.decryptedBlobUrls.clear();
+    app.decryptInFlight.clear();
+    app.imgCache.clear();
+    app.cryptoKey = null;
+    app.baseState = null;
+    app.state = null;
+    app.selectedSlotId = null;
+    $('#slotGrid').innerHTML = '';
+    $('#inspectorContent').classList.add('hidden');
+    $('#emptyInspector').classList.remove('hidden');
+    showAuthGate({
+      title: app.authMeta?.title ? `${app.authMeta.title} · Art Studio` : 'Art Studio',
+      subtitle: '잠금이 설정되었습니다. 다시 접속하려면 비밀번호를 입력하세요.',
+      foot: 'AES-256-GCM 암호화 보호 중 · 올바른 비밀번호 없이는 리소스를 복호화할 수 없습니다',
+    });
+    return;
+  }
+  try { await fetch('./api/auth/logout', { method: 'POST' }); } catch {}
+  if (app.sse) { app.sse.close(); app.sse = null; }
+  app.state = null;
+  $('#slotGrid').innerHTML = '';
+  showAuthGate({
+    title: 'GodotStudio Art Studio',
+    subtitle: '로그아웃되었습니다. 접속 비밀번호를 입력하세요.',
+    foot: '로컬 서버 세션 인증 보호 중 (ART_STUDIO_PASSWORD)',
+  });
+}
+
+function loadImg(url) {
+  if (app.imgCache.has(url)) return app.imgCache.get(url);
+  const p = new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => {
+      app.imgCache.delete(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+  app.imgCache.set(url, p);
+  return p;
+}
+
+function bustCache() {
+  app.cacheBust = Date.now();
+  app.imgCache.clear();
+}
+
+async function detectAndBoot() {
+  // 1. Check local server auth endpoint first
+  let isLocal = false;
+  let localAuth = null;
+  try {
+    const r = await fetch('./api/auth/status', { cache: 'no-store' });
+    if (r.ok && (r.headers.get('content-type') || '').includes('application/json')) {
+      localAuth = await r.json();
+      isLocal = true;
+    }
+  } catch {}
+
+  if (isLocal) {
+    app.staticMode = false;
+    app.authRequired = Boolean(localAuth.required);
+    if (localAuth.required && !localAuth.authenticated) {
+      showAuthGate({
+        title: `${localAuth.title || localAuth.slug} · Art Studio`,
+        subtitle: '로컬 Art Studio 접속 비밀번호를 입력하세요',
+        foot: '.env 의 ART_STUDIO_PASSWORD 환경변수로 보호 중입니다',
+      });
+      return;
+    }
+    hideAuthGate();
+    app.state = await api('./api/state');
+    renderAll();
+    startSse();
+    return;
+  }
+
+  // 2. Static live mode (GitHub Pages)
+  app.staticMode = true;
+  let authMeta = null;
+  try {
+    const ar = await fetch('./data/auth.json', { cache: 'no-store' });
+    if (ar.ok) authMeta = await ar.json();
+  } catch {}
+
+  if (authMeta?.encrypted) {
+    app.staticEncrypted = true;
+    app.authRequired = true;
+    app.authMeta = authMeta;
+    const saved = (() => { try { return sessionStorage.getItem(authSessionKey()); } catch { return null; } })();
+    if (saved) {
+      try {
+        await unlockStaticEncrypted(saved);
+        hideAuthGate();
+        renderAll();
+        return;
+      } catch {
+        try { sessionStorage.removeItem(authSessionKey()); } catch {}
+      }
+    }
+    showAuthGate({
+      title: `${authMeta.title || authMeta.slug} · Art Studio`,
+      subtitle: '접속 비밀번호를 입력해 암호화된 리소스를 복호화하세요',
+      foot: 'AES-256-GCM (PBKDF2-SHA256) 암호화 보호 중 · 올바른 비밀번호 없이는 이미지와 템플릿이 열리지 않습니다',
+    });
+    return;
+  }
+
+  const sr = await fetch('./data/state.json', { cache: 'no-store' });
+  if (!sr.ok) {
+    toast('상태 데이터를 불러오지 못했습니다(./data/state.json 없음)', 'error');
+    return;
+  }
+  app.baseState = await sr.json();
+  app.staticSlotOverrides = loadStaticLocalOverrides(app.baseState.slug);
+  recomputeStaticState();
+  hideAuthGate();
+  renderAll();
+}
+
+function renderAll() {
+  renderTopbar();
+  renderSidebar();
+  renderCatalog();
+  if (app.selectedSlotId) renderInspector();
+  populateSimulators();
+  populateRemote();
+}
+
+async function refreshState(forceContract = false) {
+  if (app.staticMode) {
+    recomputeStaticState();
+    renderAll();
+    return;
+  }
+  app.state = await api(`./api/state${forceContract ? '?refresh=1' : ''}`);
+  renderAll();
+}
+
+function renderTopbar() {
+  const s = app.state;
+  if (!s) return;
+  const modeSuffix = app.staticMode ? ' · LIVE' : '';
+  $('#projectTitle').textContent = `${s.title} · Art Studio${modeSuffix}`;
+  $('#projectMeta').textContent = `${s.slots.length} 슬롯 · ${s.totalAssets} 에셋 · ${s.palette.length}색 팔레트`;
+  $('#reviewCountPill').textContent = String(s.counts.review ?? 0);
+  const done = (s.counts.approved ?? 0) + (s.counts.keep ?? 0);
+  const pct = s.counts.total ? Math.round((done / s.counts.total) * 100) : 0;
+  $('#progressText').textContent = `${s.counts.approved ?? 0} / ${s.counts.total}`;
+  $('#progressFill').style.width = `${pct}%`;
+
+  const aseDot = $('#aseDot');
+  const gameDot = $('#gameDot');
+  if (app.staticMode) {
+    aseDot.className = 'dot ok';
+    $('#aseStatusText').textContent = app.staticEncrypted
+      ? 'GitHub Pages 암호화 라이브 (AES-256-GCM)'
+      : 'GitHub Pages 라이브 (브라우저 코덱 활성)';
+    gameDot.className = 'dot warn';
+    $('#gameStatusText').textContent = '정적 웹 모드 (템플릿 받기·드롭 검수)';
+    $('#btnPingGame').classList.add('hidden');
+    $('#btnLaunchGame').textContent = app.staticEncrypted ? '🔐 암호화 라이브' : '🌐 라이브 웹 모드';
+  } else {
+    aseDot.className = `dot ${s.aseprite.installed ? 'ok' : 'warn'}`;
+    $('#aseStatusText').textContent = s.aseprite.installed
+      ? `Aseprite 연결됨 (${s.aseprite.source})`
+      : 'Aseprite 미감지 (JS 파서·PNG 드롭 가동)';
+    gameDot.className = `dot ${s.game.connected ? 'ok' : ''}`;
+    $('#gameStatusText').textContent = s.game.connected ? '실행 중인 게임 연결됨' : '게임 대기 중';
+    $('#btnPingGame').classList.remove('hidden');
+  }
+}
+
+function renderSidebar() {
+  const s = app.state;
+  const chips = [
+    ['all', `전체 (${s.counts.total})`],
+    ['todo', `교체필요 (${s.counts.todo})`],
+    ['wip', `작업중 (${s.counts.wip})`],
+    ['review', `검수대기 (${s.counts.review})`],
+    ['approved', `승인완료 (${s.counts.approved})`],
+    ['draft', `임시 (${s.counts.draft})`],
+    ['keep', `유지 (${s.counts.keep})`],
+    ['issues', `경고/반려 (${s.counts.warned + s.counts.rejected})`],
+  ];
+  $('#statusChips').innerHTML = chips
+    .map(([k, label]) => `<button class="chip ${app.statusFilter === k ? 'active' : ''}" data-status="${k}">${label}</button>`)
+    .join('');
+
+  const byCat = new Map();
+  for (const slot of s.slots) {
+    const c = byCat.get(slot.category) ?? { total: 0, approved: 0 };
+    c.total++;
+    if (slot.state.status === 'approved') c.approved++;
+    byCat.set(slot.category, c);
+  }
+
+  const items = [
+    `<button class="cat-item ${app.category === 'all' ? 'active' : ''}" data-cat="all"><span>전체 카테고리</span><span class="cat-count">${s.slots.length}</span></button>`,
+    ...s.categories.map((cat) => {
+      const stat = byCat.get(cat.id) ?? { total: 0, approved: 0 };
+      return `<button class="cat-item ${app.category === cat.id ? 'active' : ''}" data-cat="${cat.id}">
+        <span>${cat.label}</span>
+        <span class="cat-count">${stat.approved}/${stat.total}</span>
+      </button>`;
+    }),
+  ];
+  $('#categoryList').innerHTML = items.join('');
+}
+
+function getFilteredSlots() {
+  if (!app.state) return [];
+  const q = app.search.trim().toLowerCase();
+  return app.state.slots.filter((slot) => {
+    if (app.category !== 'all' && slot.category !== app.category) return false;
+    if (app.statusFilter === 'issues') {
+      const r = slot.state.lastReport;
+      if (!r || (r.ok && !(r.warnings?.length))) return false;
+    } else if (app.statusFilter !== 'all' && slot.state.status !== app.statusFilter) {
+      return false;
+    }
+    if (q) {
+      const hay = `${slot.id} ${slot.label} ${slot.brief} ${slot.state.note} ${slot.assetIds.join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderCatalog() {
+  const slots = getFilteredSlots();
+  $('#listSummary').textContent = `${slots.length}개 슬롯`;
+  const hints = {
+    director: '체크박스로 교체 대상을 지정하고 의도 메모를 남겨 Art Kit으로 아트팀에 넘기세요.',
+    artist: app.staticMode
+      ? '.aseprite 템플릿을 내려받아 수정한 뒤, 드래그&드롭하면 브라우저에서 즉시 규격 검수 & 비교됩니다!'
+      : '슬롯 클릭 → Aseprite 열기 → 밑그림 위에서 Ctrl+S 저장 시 즉시 규격 검사 & 게임 반영!',
+    review: '검수대기 슬롯의 Before/After 어니언스킨을 확인하고 승인 & 잠금을 클릭하세요.',
+  };
+  $('#modeHint').textContent = hints[app.mode] ?? '';
+  $('#directorBatchBar').classList.toggle('hidden', app.mode !== 'director');
+  if (app.staticMode) $('#btnInitTemplates')?.classList.add('hidden');
+
+  const grid = $('#slotGrid');
+  grid.innerHTML = slots
+    .map((slot) => {
+      const st = slot.state;
+      const meta = STATUS_META[st.status] ?? STATUS_META.draft;
+      const rep = st.lastReport;
+      const thumbId = slot.assetIds[0];
+      const thumbVariant = st.status === 'review' && slot.hasStaged ? 'staged' : 'live';
+      const url = assetUrl(thumbId, thumbVariant, slot.id);
+      const imgAttrs = app.staticEncrypted && !url
+        ? `data-enc-asset="${thumbId}" data-enc-variant="${thumbVariant}"`
+        : `src="${url}" loading="lazy"`;
+      const checked = app.checkedIds.has(slot.id) ? 'checked' : '';
+      const selected = app.selectedSlotId === slot.id ? 'selected' : '';
+      return `
+        <div class="slot-card ${selected}" data-slot="${slot.id}">
+          ${app.mode === 'director' ? `<input type="checkbox" class="card-check" data-check="${slot.id}" ${checked} />` : ''}
+          <div class="card-thumb-split">
+            <div class="thumb-half dark"><img ${imgAttrs} /></div>
+            <div class="thumb-half light"><img ${imgAttrs} /></div>
+          </div>
+          <div class="card-title" title="${slot.label}">${slot.label}</div>
+          <div class="card-spec">
+            <span>${slot.canvas.width}×${slot.canvas.height} · ${slot.expectedFrames}F</span>
+            <span>${slot.assetIds.length}장</span>
+          </div>
+          <div class="card-badges">
+            <span class="badge ${meta.cls}">${meta.label}</span>
+            ${st.artistLocked ? '<span class="badge badge-lock">🔒 잠금</span>' : ''}
+            ${rep && !rep.ok ? `<span class="badge badge-reject">반려 ${rep.rejects.length}</span>` : ''}
+            ${rep && rep.ok && rep.warnings?.length ? `<span class="badge badge-warn">경고 ${rep.warnings.length}</span>` : ''}
+            ${st.note ? '<span class="badge badge-wip">메모</span>' : ''}
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  if (app.staticEncrypted) {
+    hydrateEncryptedThumbnails(grid);
+  }
+}
+
+function hydrateEncryptedThumbnails(container) {
+  if (app.thumbObserver) app.thumbObserver.disconnect();
+  const imgs = [...container.querySelectorAll('img[data-enc-asset]')];
+  if (!imgs.length) return;
+  const loadEl = async (el) => {
+    const aid = el.dataset.encAsset;
+    const variant = el.dataset.encVariant || 'live';
+    if (!aid) return;
+    delete el.dataset.encAsset;
+    const url = await resolveAssetSrc(aid, variant);
+    if (url) el.src = url;
+  };
+  app.thumbObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        app.thumbObserver.unobserve(entry.target);
+        loadEl(entry.target);
+      }
+    },
+    { root: container, rootMargin: '260px' },
+  );
+  for (const img of imgs) app.thumbObserver.observe(img);
+}
+
+function currentSlot() {
+  return app.state?.slots.find((s) => s.id === app.selectedSlotId) ?? null;
+}
+
+function renderInspector() {
+  const slot = currentSlot();
+  if (!slot) {
+    $('#emptyInspector').classList.remove('hidden');
+    $('#inspectorContent').classList.add('hidden');
+    return;
+  }
+  $('#emptyInspector').classList.add('hidden');
+  const box = $('#inspectorContent');
+  box.classList.remove('hidden');
+
+  const st = slot.state;
+  const meta = STATUS_META[st.status] ?? STATUS_META.draft;
+  const rep = st.lastReport;
+  const hasMultiFrame = slot.expectedFrames > 1;
+  const isSheet = slot.format === 'sheet_2row';
+  const isLayers = slot.format === 'layered_pack_layers';
+
+  if (!app._zoomTouched) {
+    app.zoom = slot.canvas.width <= 24 ? 6 : slot.canvas.width <= 48 ? 4 : slot.canvas.width <= 120 ? 2 : 1;
+  }
+
+  let diagHtml = '';
+  if (!rep) {
+    diagHtml = `<div class="diag-item ok">아직 수정 전 원본 상태입니다. ${app.staticMode ? '.aseprite 템플릿을 내려받아 작업 후 여기에 드롭하면 브라우저에서 즉시 규격 검사가 실행됩니다.' : 'Aseprite로 열거나 PNG를 드롭하면 자동 규격 검사가 실행됩니다.'}</div>`;
+  } else {
+    const items = [];
+    for (const r of rep.rejects ?? []) {
+      items.push(`<div class="diag-item reject"><strong>[차단 · ${r.code}]</strong> ${r.message}</div>`);
+    }
+    for (const w of rep.warnings ?? []) {
+      items.push(`<div class="diag-item warn"><strong>[경고 · ${w.code}]</strong> ${w.message}</div>`);
+    }
+    if (rep.ok && !(rep.warnings?.length)) {
+      const diffPct = rep.metrics?.diffs?.[0] ? Math.round(rep.metrics.diffs[0].diffRatio * 1000) / 10 : null;
+      items.push(`<div class="diag-item ok"><strong>[PASS]</strong> 모든 가드레일(크기·프레임·레이어·알파·${app.state.palette.length}색 팔레트)을 완벽히 통과했습니다!${diffPct !== null ? ` (원본 대비 변경 ${diffPct}%)` : ''}</div>`);
+    }
+    diagHtml = items.join('');
+  }
+
+  const hasFixableWarn = Boolean(rep?.warnings?.some((w) => w.fixable));
+
+  const assetSelectorHtml = slot.assetIds.length > 1
+    ? `<label class="field" style="margin:6px 0 0"><span>개별 PNG 교체 대상 에셋</span>
+        <select id="pngTargetAsset">${slot.assetIds.map((id, i) => `<option value="${id}" ${i === app.activeAssetIdx ? 'selected' : ''}>${id}.png</option>`).join('')}</select>
+       </label>`
+    : '';
+
+  box.innerHTML = `
+    <div class="insp-head">
+      <div>
+        <h3 class="insp-title">${slot.label}</h3>
+        <div class="insp-sub">
+          <code>${slot.id}</code> · ${FORMAT_LABELS[slot.format] ?? slot.format} ·
+          캔버스 <strong>${slot.canvas.width}×${slot.canvas.height}</strong> · ${slot.expectedFrames}프레임 ·
+          필수 레이어: <code>${(slot.requiredLayers ?? []).join(', ')}</code>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <span class="badge ${meta.cls}">${meta.label}</span>
+        ${st.artistLocked ? '<span class="badge badge-lock">🔒 아티스트 잠금</span>' : ''}
+      </div>
+    </div>
+
+    <div class="stage-card">
+      <div class="stage-controls">
+        <div class="seg-group">
+          ${[1, 2, 4, 6, 8].map((z) => `<button class="seg-btn ${app.zoom === z ? 'active' : ''}" data-zoom="${z}">${z}x</button>`).join('')}
+        </div>
+        <div class="seg-group">
+          ${[
+            ['single', '단독'],
+            ['side', '원본↔현재'],
+            ['slider', '슬라이더'],
+            ['onion', '어니언 50%'],
+            ['blink', '점멸'],
+          ].map(([m, l]) => `<button class="seg-btn ${app.compareMode === m ? 'active' : ''}" data-cmp="${m}">${l}</button>`).join('')}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <label class="check"><input type="checkbox" id="chkGrid" ${app.showGrid ? 'checked' : ''} /> 격자</label>
+          <label class="check"><input type="checkbox" id="chkGuides" ${app.showGuides ? 'checked' : ''} /> 안전선</label>
+          ${slot.format === 'multiframe_anchors' ? `<label class="check"><input type="checkbox" id="chkAnchors" ${app.showAnchors ? 'checked' : ''} /> 앵커</label>` : ''}
+        </div>
+      </div>
+
+      <div class="dual-stage">
+        <div class="stage-box dark">
+          <div class="stage-tag">DARK BG</div>
+          <canvas id="inspCanvasDark"></canvas>
+        </div>
+        <div class="stage-box light">
+          <div class="stage-tag">LIGHT BG</div>
+          <canvas id="inspCanvasLight"></canvas>
+        </div>
+      </div>
+
+      ${app.compareMode === 'slider' ? `
+        <div class="slider-bar">
+          <span>원본</span>
+          <input type="range" id="cmpSlider" min="0" max="100" value="${app.sliderVal}" />
+          <span>현재</span>
+        </div>` : ''}
+
+      ${(hasMultiFrame || isSheet || isLayers) ? `
+        <div class="anim-bar">
+          ${hasMultiFrame ? `
+            <button class="btn btn-sm btn-ghost" id="btnAnimToggle">${app.playing ? '⏸ 일시정지' : '▶ 재생'}</button>
+            <button class="btn btn-sm btn-ghost" id="btnAnimPrev">◀</button>
+            <span id="frameLabel" class="muted">Frame 1 / ${slot.expectedFrames}</span>
+            <button class="btn btn-sm btn-ghost" id="btnAnimNext">▶</button>
+          ` : ''}
+          ${isSheet ? `
+            <div class="seg-group" style="margin-left:auto">
+              ${[['both', '배경+전경'], ['back', 'back_stage만'], ['front', 'front_props만']]
+                .map(([k, l]) => `<button class="seg-btn ${app.sheetLayerMode === k ? 'active' : ''}" data-sheet-layer="${k}">${l}</button>`).join('')}
+            </div>` : ''}
+        </div>` : ''}
+    </div>
+
+    <div class="action-bar">
+      ${app.staticMode ? '' : '<button class="btn btn-accent" id="btnOpenAse">✏️ Aseprite로 열기</button>'}
+      <button class="btn ${app.staticMode ? 'btn-accent' : 'btn-ghost'}" id="btnDownloadAse">⬇️ .aseprite 템플릿 받기</button>
+      ${app.staticMode ? '' : '<button class="btn btn-ghost" id="btnRevealAse">📂 폴더 열기</button><button class="btn btn-ghost" id="btnCompileDisk">🔄 재검수/컴파일</button>'}
+      ${(!app.staticMode && slot.remoteAction) ? `<button class="btn btn-warn" id="btnRemoteSlot">🎮 게임에서 보기</button>` : ''}
+      ${slot.hasOriginal ? `<button class="btn btn-danger" id="btnRevertSlot">↩️ 원본 복원</button>` : ''}
+    </div>
+
+    <div class="dropzone" id="slotDropzone">
+      <div><strong>.aseprite</strong> 또는 <strong>.png</strong> 파일을 여기에 드래그&드롭하거나 클릭해 즉시 교체·검수</div>
+      <div class="dropzone-sub">${app.staticMode ? '브라우저 내장 코덱이 즉시 규격 검수 · 어니언스킨 비교 · 착장 시뮬레이터 반영을 수행합니다' : 'Ctrl+S 저장 감시기가 켜져 있어 Aseprite에서 저장만 해도 자동 반영됩니다'}</div>
+      ${assetSelectorHtml}
+      <input type="file" id="slotFileInput" accept=".aseprite,.ase,.png" hidden />
+    </div>
+
+    <div class="panel-card">
+      <h4>
+        <span>🛡️ 가드레일 자동 검수</span>
+        <span class="muted" style="font-weight:400;font-size:11px">크기·레이어·프레임=차단 / 알파·팔레트=경고+보정</span>
+      </h4>
+      <div class="diag-list">${diagHtml}</div>
+      ${hasFixableWarn ? `
+        <div class="autofix-row">
+          <button class="btn btn-sm btn-warn" id="btnFixAlpha">✨ 반투명 알파 정리</button>
+          <button class="btn btn-sm btn-warn" id="btnFixPalette">🎨 ${app.state.palette.length}색 팔레트 스냅</button>
+          <button class="btn btn-sm btn-accent" id="btnFixBoth">⚡ 알파+팔레트 일괄 보정</button>
+        </div>` : ''}
+    </div>
+
+    <div class="panel-card">
+      <h4><span>📋 디렉터 의도 브리프 & 검수 핸드오프</span></h4>
+      <div class="brief-rules">
+        ${slot.brief ? `<div><strong>규격/용도:</strong> ${slot.brief}</div>` : ''}
+        ${slot.dos?.length ? `<div><strong>지켜야 할 것:</strong><ul>${slot.dos.map((d) => `<li>${d}</li>`).join('')}</ul></div>` : ''}
+        ${slot.donts?.length ? `<div><strong>금지 사항:</strong><ul>${slot.donts.map((d) => `<li>${d}</li>`).join('')}</ul></div>` : ''}
+      </div>
+
+      <label class="field">
+        <span>디렉터 의도 메모 (아트팀에게 전달되는 지시)</span>
+        <textarea id="inspNote" rows="2" placeholder="예: 오른쪽 시선 유지, 네온 시안 광택 강조, 과장된 SD 금지">${st.note}</textarea>
+      </label>
+
+      <label class="field">
+        <span>검수 코멘트 / 반려 사유</span>
+        <textarea id="inspReviewComment" rows="2" placeholder="반려 시 수정 요청 사항 입력">${st.reviewComment}</textarea>
+      </label>
+
+      <div class="workflow-btns">
+        <button class="btn btn-ghost" id="btnSaveNotes">💾 메모 저장</button>
+        <button class="btn btn-warn" id="btnMarkTodo">📌 교체 필요</button>
+        <button class="btn btn-ghost" id="btnMarkReview">📨 검수 요청</button>
+        <button class="btn btn-success" id="btnApproveSlot">✅ 승인 & 잠금 (Approve)</button>
+        <button class="btn btn-danger" id="btnRejectRevision">🔁 수정 반려</button>
+        <button class="btn btn-ghost" id="btnMarkKeep">➖ 원본 유지</button>
+      </div>
+    </div>
+  `;
+
+  bindInspectorEvents(slot);
+  drawInspectorCanvases();
+}
+
+function updateStaticSlot(slotId, patch) {
+  app.staticSlotOverrides[slotId] = {
+    ...(app.staticSlotOverrides[slotId] ?? {}),
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  saveStaticLocalOverrides(app.state.slug, app.staticSlotOverrides);
+  recomputeStaticState();
+}
+
+async function handleStaticDrop(slot, file) {
+  const palette = app.state.palette ?? [];
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.aseprite') || lower.endsWith('.ase')) {
+    const ab = await file.arrayBuffer();
+    const ase = await decodeAsepriteBrowser(ab);
+    const { report, outputs } = validateAndExtractAseBrowser(slot, ase, palette);
+    if (report.ok) {
+      for (const [aid, dataUrl] of Object.entries(outputs)) app.liveAssetUrls[aid] = dataUrl;
+      app.liveUploadedFiles[slot.id] = { name: `${slot.id}.aseprite`, bytes: new Uint8Array(ab) };
+      updateStaticSlot(slot.id, { status: 'review', lastReport: report });
+      bustCache();
+      toast(`${file.name} 브라우저 검수 통과! Before/After로 비교하고 Art Kit으로 내보낼 수 있습니다.`, 'success');
+    } else {
+      updateStaticSlot(slot.id, { lastReport: report });
+      toast(`차단됨: ${report.rejects[0]?.message ?? ''}`, 'error');
+    }
+    renderAll();
+    return;
+  }
+
+  if (lower.endsWith('.png')) {
+    const targetId = $('#pngTargetAsset')?.value || slot.assetIds[0];
+    const rgba = await pngBlobToRgba(file);
+    const expW = slot.format === 'sheet_2row' ? slot.sheetSize.width : slot.canvas.width;
+    const expH = slot.format === 'sheet_2row' ? slot.sheetSize.height : slot.canvas.height;
+    const rejects = [];
+    const warnings = [];
+    if (rgba.width !== expW || rgba.height !== expH) {
+      rejects.push({ code: 'CANVAS_SIZE', message: `PNG 크기 불일치: 기대 ${expW}x${expH}, 실제 ${rgba.width}x${rgba.height}` });
+    }
+    const stat = inspectRgbaBrowser(rgba, palette, { margin: slot.safeMargin ?? 0, expectBottomBaseline: Boolean(slot.bottomBaseline) });
+    if (stat.opaqueCount === 0) rejects.push({ code: 'EMPTY_CANVAS', message: '빈 이미지입니다' });
+    if (stat.semiAlphaCount > 0) warnings.push({ code: 'SEMI_ALPHA', fixable: true, count: stat.semiAlphaCount, message: `반투명 알파 픽셀 ${stat.semiAlphaCount}개 감지 — 원클릭 보정 가능` });
+    if (stat.offPaletteCount > 0 && palette.length > 0) warnings.push({ code: 'OFF_PALETTE', fixable: true, count: stat.offPaletteCount, message: `잠금 팔레트 외 색상 ${stat.offPaletteUnique}종(${stat.offPaletteCount}px) — 원클릭 팔레트 스냅 가능` });
+    const report = { ok: rejects.length === 0, rejects, warnings, metrics: {} };
+    if (report.ok) {
+      app.liveAssetRgba[targetId] = rgba;
+      app.liveAssetUrls[targetId] = rgbaToDataUrl(rgba);
+      app.liveUploadedFiles[slot.id] = { name: `${targetId}.png`, bytes: new Uint8Array(await file.arrayBuffer()) };
+      updateStaticSlot(slot.id, { status: 'review', lastReport: report });
+      bustCache();
+      toast(`${targetId}.png 브라우저 검수 통과 & 반영!`, 'success');
+    } else {
+      updateStaticSlot(slot.id, { lastReport: report });
+      toast(`차단됨: ${rejects[0]?.message ?? ''}`, 'error');
+    }
+    renderAll();
+    return;
+  }
+  toast('.aseprite 또는 .png 파일만 지원합니다', 'error');
+}
+
+async function handleStaticAutoFix(slot, fixAlpha, fixPalette) {
+  const palette = app.state.palette ?? [];
+  const uploaded = app.liveUploadedFiles[slot.id];
+  if (uploaded && uploaded.name.endsWith('.aseprite')) {
+    const ase = await decodeAsepriteBrowser(uploaded.bytes);
+    const { report, outputs } = validateAndExtractAseBrowser(slot, ase, palette, { fixAlpha, fixPalette });
+    for (const [aid, dataUrl] of Object.entries(outputs)) app.liveAssetUrls[aid] = dataUrl;
+    updateStaticSlot(slot.id, { lastReport: report });
+    bustCache();
+    toast('브라우저 자동 보정 완료!', 'success');
+    renderAll();
+    return;
+  }
+  for (const aid of slot.assetIds) {
+    const cur = app.liveAssetRgba[aid];
+    if (!cur) continue;
+    const fixed = autoFixRgbaBrowser(cur, palette, { fixAlpha, fixPalette });
+    app.liveAssetRgba[aid] = fixed;
+    app.liveAssetUrls[aid] = rgbaToDataUrl(fixed);
+  }
+  updateStaticSlot(slot.id, { lastReport: { ok: true, rejects: [], warnings: [], metrics: {} } });
+  bustCache();
+  toast('브라우저 자동 보정 완료!', 'success');
+  renderAll();
+}
+
+function bindInspectorEvents(slot) {
+  $$('#inspectorContent [data-zoom]').forEach((b) =>
+    b.addEventListener('click', () => {
+      app._zoomTouched = true;
+      app.zoom = Number(b.dataset.zoom);
+      renderInspector();
+    }),
+  );
+  $$('#inspectorContent [data-cmp]').forEach((b) =>
+    b.addEventListener('click', () => {
+      app.compareMode = b.dataset.cmp;
+      renderInspector();
+    }),
+  );
+  $$('#inspectorContent [data-sheet-layer]').forEach((b) =>
+    b.addEventListener('click', () => {
+      app.sheetLayerMode = b.dataset.sheetLayer;
+      renderInspector();
+    }),
+  );
+  $('#chkGrid')?.addEventListener('change', (e) => { app.showGrid = e.target.checked; drawInspectorCanvases(); });
+  $('#chkGuides')?.addEventListener('change', (e) => { app.showGuides = e.target.checked; drawInspectorCanvases(); });
+  $('#chkAnchors')?.addEventListener('change', (e) => { app.showAnchors = e.target.checked; drawInspectorCanvases(); });
+  $('#cmpSlider')?.addEventListener('input', (e) => { app.sliderVal = Number(e.target.value); drawInspectorCanvases(); });
+  $('#pngTargetAsset')?.addEventListener('change', (e) => { app.activeAssetIdx = e.target.selectedIndex; });
+
+  $('#btnAnimToggle')?.addEventListener('click', () => { app.playing = !app.playing; renderInspector(); });
+  $('#btnAnimPrev')?.addEventListener('click', () => { app.playing = false; app.frameIdx = (app.frameIdx - 1 + slot.expectedFrames) % slot.expectedFrames; drawInspectorCanvases(); });
+  $('#btnAnimNext')?.addEventListener('click', () => { app.playing = false; app.frameIdx = (app.frameIdx + 1) % slot.expectedFrames; drawInspectorCanvases(); });
+  $('#btnDownloadAse')?.addEventListener('click', () => downloadSlotTemplate(slot));
+
+  $('#btnOpenAse')?.addEventListener('click', async () => {
+    try {
+      const res = await api(`./api/slot/${encodeURIComponent(slot.id)}/open-aseprite`, { method: 'POST' });
+      if (res.ok) toast(`Aseprite로 열었습니다: ${slot.id}.aseprite`, 'success');
+      else toast(res.error || 'Aseprite를 실행하지 못했습니다', 'error');
+      await refreshState();
+    } catch (e) { toast(e.message, 'error'); }
+  });
+
+  $('#btnRevealAse')?.addEventListener('click', async () => {
+    try { await api(`./api/slot/${encodeURIComponent(slot.id)}/reveal`, { method: 'POST' }); }
+    catch (e) { toast(e.message, 'error'); }
+  });
+
+  $('#btnCompileDisk')?.addEventListener('click', async () => {
+    try {
+      const res = await api(`./api/slot/${encodeURIComponent(slot.id)}/compile`, { method: 'POST' });
+      bustCache();
+      toast(res.ok ? '규격 통과 & 컴파일 완료!' : `규격 차단: ${res.report.rejects[0]?.message ?? ''}`, res.ok ? 'success' : 'error');
+      await refreshState();
+    } catch (e) { toast(e.message, 'error'); }
+  });
+
+  $('#btnRemoteSlot')?.addEventListener('click', async () => {
+    try {
+      const res = await api('./api/remote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(slot.remoteAction),
+      });
+      toast(res.ok ? '실행 중인 게임에 해당 장면을 띄웠습니다!' : (res.error || '게임 응답 없음'), res.ok ? 'success' : 'error');
+    } catch (e) { toast(e.message, 'error'); }
+  });
+
+  $('#btnRevertSlot')?.addEventListener('click', async () => {
+    if (!confirm(`"${slot.label}"을(를) 원본 이미지로 복원할까요?`)) return;
+    if (app.staticMode) {
+      for (const aid of slot.assetIds) {
+        delete app.liveAssetUrls[aid];
+        delete app.liveAssetRgba[aid];
+      }
+      delete app.liveUploadedFiles[slot.id];
+      updateStaticSlot(slot.id, { status: 'draft', artistLocked: false, lastReport: null });
+      bustCache();
+      toast('원본으로 복원했습니다.', 'success');
+      renderAll();
+      return;
+    }
+    try {
+      await api(`./api/slot/${encodeURIComponent(slot.id)}/revert`, { method: 'POST' });
+      bustCache();
+      toast('원본으로 복원하고 게임에 반영했습니다.', 'success');
+      await refreshState();
+    } catch (e) { toast(e.message, 'error'); }
+  });
+
+  const doAutoFix = async (fixAlpha, fixPalette) => {
+    if (app.staticMode) return handleStaticAutoFix(slot, fixAlpha, fixPalette);
+    try {
+      const res = await api(`./api/slot/${encodeURIComponent(slot.id)}/autofix`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ fixAlpha, fixPalette }),
+      });
+      bustCache();
+      toast(res.ok ? '자동 보정 및 게임 핫리로드 완료!' : '보정 실패', res.ok ? 'success' : 'error');
+      await refreshState();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+  $('#btnFixAlpha')?.addEventListener('click', () => doAutoFix(true, false));
+  $('#btnFixPalette')?.addEventListener('click', () => doAutoFix(false, true));
+  $('#btnFixBoth')?.addEventListener('click', () => doAutoFix(true, true));
+
+  const saveStatus = async (status, extra = {}) => {
+    const payload = {
+      ...(status ? { status } : {}),
+      note: $('#inspNote').value,
+      reviewComment: $('#inspReviewComment').value,
+      ...extra,
+    };
+    if (app.staticMode) {
+      updateStaticSlot(slot.id, payload);
+      toast(status === 'approved' ? '승인 완료 & 잠금 저장(브라우저 로컬 저장)!' : '상태가 저장되었습니다.', 'success');
+      renderAll();
+      return;
+    }
+    try {
+      await api(`./api/slot/${encodeURIComponent(slot.id)}/state`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      bustCache();
+      toast(status === 'approved' ? '승인 완료 & 아티스트 잠금(🔒) 적용!' : '상태가 저장되었습니다.', 'success');
+      await refreshState();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+  $('#btnSaveNotes')?.addEventListener('click', () => saveStatus(null));
+  $('#btnMarkTodo')?.addEventListener('click', () => saveStatus('todo', { artistLocked: false }));
+  $('#btnMarkReview')?.addEventListener('click', () => saveStatus('review'));
+  $('#btnApproveSlot')?.addEventListener('click', () => saveStatus('approved', { artistLocked: true }));
+  $('#btnRejectRevision')?.addEventListener('click', () => saveStatus('todo', { artistLocked: false }));
+  $('#btnMarkKeep')?.addEventListener('click', () => saveStatus('keep'));
+
+  const dz = $('#slotDropzone');
+  const fileInput = $('#slotFileInput');
+  const handleFile = async (file) => {
+    if (!file) return;
+    if (app.staticMode) {
+      try { await handleStaticDrop(slot, file); }
+      catch (e) { toast(e.message, 'error'); }
+      return;
+    }
+    const buf = await file.arrayBuffer();
+    try {
+      if (file.name.toLowerCase().endsWith('.aseprite') || file.name.toLowerCase().endsWith('.ase')) {
+        const res = await api(`./api/slot/${encodeURIComponent(slot.id)}/compile`, { method: 'POST', body: buf });
+        bustCache();
+        toast(res.ok ? `${file.name} 검수 통과 & 반영!` : `차단됨: ${res.report.rejects[0]?.message}`, res.ok ? 'success' : 'error');
+      } else if (file.name.toLowerCase().endsWith('.png')) {
+        const targetId = $('#pngTargetAsset')?.value || slot.assetIds[0];
+        const res = await api(`./api/slot/${encodeURIComponent(slot.id)}/upload-png?assetId=${encodeURIComponent(targetId)}`, {
+          method: 'POST',
+          body: buf,
+        });
+        bustCache();
+        toast(res.report.ok ? `${targetId}.png 교체 & 게임 반영!` : `차단됨: ${res.report.rejects[0]?.message}`, res.report.ok ? 'success' : 'error');
+      } else {
+        toast('.aseprite 또는 .png 파일만 지원합니다', 'error');
+        return;
+      }
+      await refreshState();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+
+  dz?.addEventListener('click', (e) => {
+    if (e.target.tagName === 'SELECT' || e.target.tagName === 'OPTION') return;
+    fileInput.click();
+  });
+  fileInput?.addEventListener('change', (e) => handleFile(e.target.files?.[0]));
+  dz?.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
+  dz?.addEventListener('dragleave', () => dz.classList.remove('over'));
+  dz?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dz.classList.remove('over');
+    handleFile(e.dataTransfer.files?.[0]);
+  });
+}
+
+async function drawInspectorCanvases() {
+  const slot = currentSlot();
+  if (!slot) return;
+  const cDark = $('#inspCanvasDark');
+  const cLight = $('#inspCanvasLight');
+  if (!cDark || !cLight) return;
+
+  const w = slot.canvas.width;
+  const h = slot.canvas.height;
+  const z = app.zoom;
+  const isSide = app.compareMode === 'side';
+  const cw = (isSide ? w * 2 + 8 : w) * z;
+  const ch = h * z;
+
+  const fIdx = app.frameIdx % Math.max(1, slot.expectedFrames);
+  const fLabel = $('#frameLabel');
+  if (fLabel) {
+    const tag = slot.frames?.[fIdx]?.tag ? ` (${slot.frames[fIdx].tag})` : '';
+    fLabel.textContent = `Frame ${fIdx + 1} / ${slot.expectedFrames}${tag}`;
+  }
+
+  const activeVariant = slot.state.status === 'review' && slot.hasStaged ? 'staged' : 'live';
+
+  const drawFrameTo = async (ctx, variant, ox, oy, alpha = 1) => {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (slot.format === 'sheet_2row') {
+      const img = await loadAssetImage(slot.assetIds[0], variant, slot.id);
+      if (img) {
+        if (app.sheetLayerMode === 'both' || app.sheetLayerMode === 'back') {
+          ctx.drawImage(img, fIdx * w, 0, w, h, ox, oy, w * z, h * z);
+        }
+        if (app.sheetLayerMode === 'both' || app.sheetLayerMode === 'front') {
+          ctx.drawImage(img, fIdx * w, h, w, h, ox, oy, w * z, h * z);
+        }
+      }
+    } else if (slot.format === 'layered_pack_layers') {
+      for (const part of slot.parts ?? []) {
+        const img = await loadAssetImage(part.assetId, variant, slot.id);
+        if (img) ctx.drawImage(img, ox, oy, w * z, h * z);
+      }
+    } else {
+      const aid = slot.frames?.[fIdx]?.assetId ?? slot.assetIds[0];
+      const img = await loadAssetImage(aid, variant, slot.id);
+      if (img) ctx.drawImage(img, ox, oy, w * z, h * z);
+    }
+    ctx.restore();
+  };
+
+  for (const canvas of [cDark, cLight]) {
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, cw, ch);
+
+    if (app.compareMode === 'side') {
+      await drawFrameTo(ctx, 'original', 0, 0, 1);
+      await drawFrameTo(ctx, activeVariant, (w + 8) * z, 0, 1);
+      ctx.fillStyle = 'rgba(71, 244, 233, 0.5)';
+      ctx.fillRect(w * z + 3 * z, 0, Math.max(1, z), ch);
+    } else if (app.compareMode === 'slider') {
+      const splitX = Math.round((cw * app.sliderVal) / 100);
+      ctx.save(); ctx.beginPath(); ctx.rect(0, 0, splitX, ch); ctx.clip();
+      await drawFrameTo(ctx, 'original', 0, 0, 1);
+      ctx.restore();
+      ctx.save(); ctx.beginPath(); ctx.rect(splitX, 0, cw - splitX, ch); ctx.clip();
+      await drawFrameTo(ctx, activeVariant, 0, 0, 1);
+      ctx.restore();
+      ctx.fillStyle = '#47f4e9';
+      ctx.fillRect(splitX - 1, 0, 2, ch);
+    } else if (app.compareMode === 'onion') {
+      await drawFrameTo(ctx, 'original', 0, 0, 0.45);
+      await drawFrameTo(ctx, activeVariant, 0, 0, 0.8);
+    } else if (app.compareMode === 'blink') {
+      await drawFrameTo(ctx, app.blinkToggle ? 'original' : activeVariant, 0, 0, 1);
+    } else {
+      await drawFrameTo(ctx, activeVariant, 0, 0, 1);
+    }
+
+    const drawOverlays = (ox) => {
+      if (app.showGrid && z >= 3) {
+        ctx.strokeStyle = 'rgba(160, 160, 210, 0.22)';
+        ctx.lineWidth = 1;
+        for (let x = 0; x <= w; x++) {
+          ctx.beginPath(); ctx.moveTo(ox + x * z + 0.5, 0); ctx.lineTo(ox + x * z + 0.5, ch); ctx.stroke();
+        }
+        for (let y = 0; y <= h; y++) {
+          ctx.beginPath(); ctx.moveTo(ox, y * z + 0.5); ctx.lineTo(ox + w * z, y * z + 0.5); ctx.stroke();
+        }
+      }
+      if (app.showGuides) {
+        if (slot.safeMargin > 0) {
+          ctx.strokeStyle = 'rgba(71, 244, 233, 0.75)';
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(ox + slot.safeMargin * z + 0.5, slot.safeMargin * z + 0.5, (w - slot.safeMargin * 2) * z - 1, (h - slot.safeMargin * 2) * z - 1);
+          ctx.setLineDash([]);
+        }
+        if (slot.bottomBaseline) {
+          ctx.fillStyle = 'rgba(245, 91, 166, 0.85)';
+          ctx.fillRect(ox, (h - 1) * z, w * z, Math.max(2, Math.floor(z / 2)));
+        }
+      }
+      if (app.showAnchors && slot.format === 'multiframe_anchors') {
+        const anchors = slot.frames?.[fIdx]?.anchors;
+        const colors = { head: '#ff00ff', neck: '#00ffff', feet: '#00ff00', hold: '#ffff00' };
+        if (anchors) {
+          for (const [k, pt] of Object.entries(anchors)) {
+            if (pt && pt.x >= 0 && pt.y >= 0) {
+              ctx.fillStyle = colors[k];
+              ctx.fillRect(ox + pt.x * z, pt.y * z, z, z);
+            }
+          }
+        }
+      }
+    };
+    drawOverlays(0);
+    if (isSide) drawOverlays((w + 8) * z);
+  }
+}
+
+let simInitialized = false;
+function populateSimulators() {
+  if (!app.state || simInitialized) return;
+  simInitialized = true;
+
+  const { wears, crowLooks, buyerPacks } = app.state.simulator;
+  const lookSel = $('#simCrowLook');
+  lookSel.innerHTML = crowLooks.map((l) => `<option value="${l.look}">${l.look} (${l.frames.length}F)</option>`).join('');
+
+  const fillWear = (sel, slotName) => {
+    const list = wears.filter((w) => w.slot === slotName);
+    sel.innerHTML = `<option value="">(착용 안 함)</option>` + list.map((w) => `<option value="${w.assetId}" data-id="${w.id}">${w.name} (${w.assetId})</option>`).join('');
+  };
+  fillWear($('#simWearHead'), 'head');
+  fillWear($('#simWearNeck'), 'neck');
+  fillWear($('#simWearFeet'), 'feet');
+
+  const packSel = $('#simBuyerPack');
+  packSel.innerHTML = buyerPacks.map((b) => `<option value="${b.pack}">${b.pack}</option>`).join('');
+  const syncBuyerOptions = () => {
+    const pack = buyerPacks.find((b) => b.pack === packSel.value);
+    if (!pack) return;
+    $('#simBuyerFace').innerHTML = pack.faces.map((f, idx) => `<option value="${f.assetId}" ${idx === 0 ? 'selected' : ''}>${f.tag} (${f.assetId})</option>`).join('');
+    const tails = pack.parts.filter((p) => p.layerRole === 'tail');
+    const ledgers = pack.parts.filter((p) => p.layerRole === 'ledger');
+    $('#simBuyerTail').innerHTML = `<option value="">(꼬리 없음)</option>` + tails.map((p, idx) => `<option value="${p.assetId}" ${idx === 0 ? 'selected' : ''}>${p.stateRole}</option>`).join('');
+    $('#simBuyerLedger').innerHTML = `<option value="">(장부 없음)</option>` + ledgers.map((p, idx) => `<option value="${p.assetId}" ${idx === 0 ? 'selected' : ''}>${p.stateRole}</option>`).join('');
+    drawBuyerSim();
+  };
+  packSel.addEventListener('change', syncBuyerOptions);
+  ['#simBuyerFace', '#simBuyerTail', '#simBuyerLedger', '#simBuyerShowBack', '#simBuyerShowFace'].forEach((s) =>
+    $(s)?.addEventListener('change', drawBuyerSim),
+  );
+  syncBuyerOptions();
+
+  ['#simCrowLook', '#simWearHead', '#simWearNeck', '#simWearFeet', '#simShowAnchors'].forEach((s) =>
+    $(s)?.addEventListener('change', drawCrowWearSim),
+  );
+  $('#btnResetWearSim').addEventListener('click', () => {
+    $('#simWearHead').value = '';
+    $('#simWearNeck').value = '';
+    $('#simWearFeet').value = '';
+    drawCrowWearSim();
+  });
+  $('#btnApplyWearToGame').addEventListener('click', async () => {
+    if (app.staticMode) return toast('로컬 Art Studio(art-studio.cmd)에서 실행 중인 게임과 연동되는 기능입니다.', 'info');
+    const res = await api('./api/remote', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        cmd: 'preview.wear',
+        args: { head: $('#simWearHead').value, neck: $('#simWearNeck').value, feet: $('#simWearFeet').value },
+      }),
+    });
+    toast(res.ok ? '실행 중인 게임 까마귀에 착장을 적용했습니다!' : (res.error || '게임 미연결'), res.ok ? 'success' : 'error');
+  });
+  $('#btnOpenBuyerInGame').addEventListener('click', async () => {
+    if (app.staticMode) return toast('로컬 Art Studio(art-studio.cmd)에서 실행 중인 게임과 연동되는 기능입니다.', 'info');
+    const res = await api('./api/remote', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cmd: 'preview.haggle', args: { buyer: packSel.value } }),
+    });
+    toast(res.ok ? `${packSel.value} 흥정 창을 게임에 열었습니다!` : (res.error || '게임 미연결'), res.ok ? 'success' : 'error');
+  });
+}
+
+async function drawCrowWearSim() {
+  if (!app.state || app.view !== 'wear-sim') return;
+  const lookName = $('#simCrowLook')?.value;
+  const look = app.state.simulator.crowLooks.find((l) => l.look === lookName);
+  if (!look || !look.frames.length) return;
+  const f = look.frames[app.simFrame % look.frames.length];
+
+  const bodyImg = await loadAssetImage(f.assetId, 'live');
+  const headId = $('#simWearHead').value;
+  const neckId = $('#simWearNeck').value;
+  const feetId = $('#simWearFeet').value;
+  const headImg = headId ? await loadAssetImage(headId, 'live') : null;
+  const neckImg = neckId ? await loadAssetImage(neckId, 'live') : null;
+  const feetImg = feetId ? await loadAssetImage(feetId, 'live') : null;
+
+  const padTop = 8;
+  const scale = 6;
+  const cw = look.width * scale;
+  const ch = (look.height + padTop) * scale;
+
+  for (const canvas of [$('#simCrowDark'), $('#simCrowLight')]) {
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, cw, ch);
+
+    if (bodyImg) ctx.drawImage(bodyImg, 0, padTop * scale, bodyImg.width * scale, bodyImg.height * scale);
+    if (feetImg && f.anchors.feet.x >= 0) {
+      const fx = f.anchors.feet.x - Math.floor(feetImg.width / 2);
+      const fy = padTop + f.anchors.feet.y - (feetImg.height - 1);
+      ctx.drawImage(feetImg, fx * scale, fy * scale, feetImg.width * scale, feetImg.height * scale);
+    }
+    if (neckImg && f.anchors.neck.x >= 0) {
+      const nx = f.anchors.neck.x - Math.floor(neckImg.width / 2);
+      const ny = padTop + f.anchors.neck.y;
+      ctx.drawImage(neckImg, nx * scale, ny * scale, neckImg.width * scale, neckImg.height * scale);
+    }
+    if (headImg && f.anchors.head.x >= 0) {
+      const hx = f.anchors.head.x - Math.floor(headImg.width / 2);
+      const hy = padTop + f.anchors.head.y - (headImg.height - 1);
+      ctx.drawImage(headImg, hx * scale, hy * scale, headImg.width * scale, headImg.height * scale);
+    }
+    if ($('#simShowAnchors').checked) {
+      const cols = { head: '#ff00ff', neck: '#00ffff', feet: '#00ff00', hold: '#ffff00' };
+      for (const [k, pt] of Object.entries(f.anchors)) {
+        if (pt.x >= 0 && pt.y >= 0) {
+          ctx.fillStyle = cols[k];
+          ctx.fillRect(pt.x * scale, (padTop + pt.y) * scale, scale, scale);
+        }
+      }
+    }
+  }
+  $('#simAnchorReadout').textContent = `look=${look.look} frame=${app.simFrame % look.frames.length} (${f.assetId}) | head(${f.anchors.head.x},${f.anchors.head.y}) neck(${f.anchors.neck.x},${f.anchors.neck.y}) feet(${f.anchors.feet.x},${f.anchors.feet.y}) hold(${f.anchors.hold.x},${f.anchors.hold.y})`;
+}
+
+async function drawBuyerSim() {
+  if (!app.state) return;
+  const pack = app.state.simulator.buyerPacks.find((b) => b.pack === $('#simBuyerPack')?.value);
+  if (!pack) return;
+  const canvas = $('#simBuyerCanvas');
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if ($('#simBuyerShowBack').checked && pack.backAssetId) {
+    const back = await loadAssetImage(pack.backAssetId, 'live');
+    if (back) ctx.drawImage(back, 0, 0, canvas.width, canvas.height);
+  }
+  const bodyPart = pack.parts.find((p) => p.layerRole === 'body');
+  const cx = Math.floor((canvas.width - 192) / 2);
+  const cy = Math.floor((canvas.height - 192) / 2);
+
+  for (const aid of [bodyPart?.assetId, $('#simBuyerTail').value, $('#simBuyerLedger').value]) {
+    if (!aid) continue;
+    const img = await loadAssetImage(aid, 'live');
+    if (img) ctx.drawImage(img, cx, cy, img.width * 2, img.height * 2);
+  }
+  if ($('#simBuyerShowFace').checked && $('#simBuyerFace').value) {
+    const fImg = await loadAssetImage($('#simBuyerFace').value, 'live');
+    if (fImg) {
+      const fx = Math.floor((canvas.width - fImg.width * 2) / 2);
+      const fy = Math.floor((canvas.height - fImg.height * 2) / 2);
+      ctx.drawImage(fImg, fx, fy, fImg.width * 2, fImg.height * 2);
+    }
+  }
+}
+
+let remoteInitialized = false;
+function populateRemote() {
+  if (!app.state || remoteInitialized) return;
+  remoteInitialized = true;
+
+  const fire = async (cmd, args = {}) => {
+    if (app.staticMode) {
+      toast('인게임 리모컨은 로컬 PC에서 게임(play.cmd)과 함께 art-studio.cmd를 실행할 때 동작합니다.', 'info');
+      $('#remoteLog').textContent = JSON.stringify({ mode: 'static-live', info: '로컬 PC에서 npm run art-studio -- serve crow-hoard 실행 시 실시간 게임 제어 가능', cmd, args }, null, 2);
+      return;
+    }
+    try {
+      const res = await api('./api/remote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cmd, args }),
+      });
+      $('#remoteLog').textContent = JSON.stringify(res, null, 2);
+      if (cmd === 'screenshot' && res.ok) {
+        $('#remoteShotFrame').innerHTML = `<img src="./api/remote/screenshot?v=${Date.now()}" />`;
+      }
+      toast(res.ok ? `명령 실행 완료: ${cmd}` : (res.error || '실패'), res.ok ? 'success' : 'error');
+      refreshState();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+
+  $('#remoteBuyers').innerHTML = app.state.simulator.buyerPacks
+    .map((b) => `<button class="btn btn-sm btn-ghost" data-rbuyer="${b.pack}">${b.pack}</button>`).join('');
+  $$('[data-rbuyer]').forEach((b) => b.addEventListener('click', () => fire('preview.haggle', { buyer: b.dataset.rbuyer })));
+
+  const evos = app.state.slots.filter((s) => s.format === 'evolution_set');
+  $('#remoteEvos').innerHTML = evos
+    .map((s) => `<button class="btn btn-sm btn-ghost" data-revo="${s.evolutionId}">${s.evolutionId}</button>`).join('');
+  $$('[data-revo]').forEach((b) => b.addEventListener('click', () => fire('preview.evolution', { form: b.dataset.revo })));
+
+  const trays = app.state.slots.filter((s) => s.format === 'sheet_2row' && s.mbti);
+  $('#remoteTrays').innerHTML = trays
+    .map((s) => `<button class="btn btn-sm btn-ghost" data-rmbti="${s.mbti}" data-rstage="${s.stage}">${s.mbti.toUpperCase()} ${s.stage}막</button>`).join('');
+  $$('[data-rmbti]').forEach((b) =>
+    b.addEventListener('click', () => fire('preview.tray', { mbti: b.dataset.rmbti, stage: Number(b.dataset.rstage) })),
+  );
+
+  $('#btnRemoteShot').addEventListener('click', () => fire('screenshot'));
+  $('#btnRemoteReloadAll').addEventListener('click', () => fire('reload_assets', { assets: app.state.slots.flatMap((s) => s.assetIds) }));
+  $('#btnRemoteReset').addEventListener('click', () => fire('preview.reset'));
+}
+
+async function exportStaticKit(scope) {
+  let selected = app.state.slots;
+  if (scope === 'todo') {
+    selected = selected.filter((s) => ['todo', 'wip', 'review'].includes(s.state.status));
+    if (!selected.length) selected = app.state.slots.filter((s) => Boolean(app.liveUploadedFiles[s.id]));
+  } else if (scope === 'selected') {
+    selected = selected.filter((s) => app.checkedIds.has(s.id));
+  }
+  if (!selected.length) {
+    toast('내보낼 슬롯이 없습니다. 먼저 교체필요 지정 또는 체크박스로 슬롯을 선택하세요.', 'error');
+    return;
+  }
+
+  toast(`Art Kit ZIP(${selected.length}슬롯)을 브라우저에서 패키징 중...`, 'info');
+  const entries = [];
+  for (const slot of selected) {
+    const uploaded = app.liveUploadedFiles[slot.id];
+    if (uploaded) {
+      entries.push({ name: `work/${slot.category}/${uploaded.name}`, data: uploaded.bytes });
+    } else if (app.staticEncrypted) {
+      try {
+        const plain = await fetchDecryptedBytes(`./templates/${encodeURIComponent(slot.id)}.enc`);
+        entries.push({ name: `work/${slot.category}/${slot.id}.aseprite`, data: plain });
+      } catch {}
+    } else {
+      const r = await fetch(`./templates/${encodeURIComponent(slot.id)}.aseprite`);
+      if (r.ok) {
+        entries.push({ name: `work/${slot.category}/${slot.id}.aseprite`, data: new Uint8Array(await r.arrayBuffer()) });
+      }
+    }
+  }
+  if (app.staticEncrypted) {
+    try {
+      const pal = await fetchDecryptedBytes('./palette.enc');
+      entries.push({ name: 'palette.gpl', data: pal });
+    } catch {}
+  } else {
+    const palRes = await fetch('./palette.gpl');
+    if (palRes.ok) entries.push({ name: 'palette.gpl', data: new Uint8Array(await palRes.arrayBuffer()) });
+  }
+  entries.push({
+    name: 'kit-manifest.json',
+    data: JSON.stringify({
+      version: 1,
+      slug: app.state.slug,
+      exportedAt: new Date().toISOString(),
+      slots: selected.map((s) => ({ id: s.id, label: s.label, status: s.state.status, note: s.state.note })),
+    }, null, 2),
+  });
+
+  const blob = encodeZipBrowser(entries);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${app.state.slug}-art-kit.zip`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast(`Art Kit ZIP 다운로드 완료 (${selected.length}슬롯)!`, 'success');
+}
+
+function startSse() {
+  if (app.sse) { app.sse.close(); app.sse = null; }
+  let disconnectedToastShown = false;
+  const es = new EventSource('./api/events');
+  app.sse = es;
+  es.onopen = () => {
+    if (disconnectedToastShown) {
+      disconnectedToastShown = false;
+      bustCache();
+      toast('Art Studio 로컬 서버에 다시 연결되었습니다.', 'success');
+      refreshState();
+    }
+  };
+  es.onerror = () => {
+    if (!disconnectedToastShown) {
+      disconnectedToastShown = true;
+      toast('⚠️ Art Studio 로컬 서버 연결이 끊어졌습니다. art-studio.cmd 를 실행해 주세요.', 'error');
+    }
+  };
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'slot_compiled') {
+        bustCache();
+        if (msg.ok) toast(`💾 ${msg.slotId}.aseprite 저장 감지 → 규격 통과${msg.applied ? ' → 게임 실기 반영!' : ''}`, 'success');
+        else toast(`🚫 ${msg.slotId}.aseprite 규격 차단: ${msg.report?.rejects?.[0]?.message ?? ''}`, 'error');
+        refreshState();
+      } else if (msg.type === 'slot_updated' || msg.type === 'batch_updated' || msg.type === 'kit_imported') {
+        bustCache();
+        refreshState();
+      }
+    } catch {}
+  };
+}
+
+function initEvents() {
+  // Password Gate submit & Logout
+  $('#authForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pw = $('#authPasswordInput').value;
+    const errEl = $('#authError');
+    const btn = $('#authSubmitBtn');
+    errEl.classList.add('hidden');
+    btn.disabled = true;
+    btn.textContent = '검증 중...';
+    try {
+      if (app.staticMode && app.staticEncrypted) {
+        await unlockStaticEncrypted(pw);
+        hideAuthGate();
+        renderAll();
+        toast('암호화 잠금이 해제되었습니다!', 'success');
+      } else {
+        const res = await fetch('./api/auth/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ password: pw }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || '비밀번호가 올바르지 않습니다');
+        hideAuthGate();
+        app.state = await api('./api/state');
+        renderAll();
+        startSse();
+        toast('인증되었습니다!', 'success');
+      }
+    } catch {
+      errEl.textContent = '비밀번호가 올바르지 않습니다. 다시 확인해 주세요.';
+      errEl.classList.remove('hidden');
+      $('#authPasswordInput').select();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔓 잠금 해제';
+    }
+  });
+  $('#btnLogout')?.addEventListener('click', () => doLogout());
+
+  $$('.mode-btn').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      app.mode = btn.dataset.mode;
+      $$('.mode-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      if (app.mode === 'review') app.statusFilter = 'review';
+      else if (app.mode === 'artist') app.statusFilter = 'todo';
+      else app.statusFilter = 'all';
+      renderSidebar();
+      renderCatalog();
+    }),
+  );
+
+  $$('.nav-tab').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      app.view = btn.dataset.view;
+      $$('.nav-tab').forEach((b) => b.classList.toggle('active', b === btn));
+      $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${app.view}`));
+      $('#catalogSidebarControls').classList.toggle('hidden', app.view !== 'catalog');
+      if (app.view === 'wear-sim') drawCrowWearSim();
+      if (app.view === 'buyer-sim') drawBuyerSim();
+    }),
+  );
+
+  $('#searchInput').addEventListener('input', (e) => { app.search = e.target.value; renderCatalog(); });
+  $('#statusChips').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-status]');
+    if (!chip) return;
+    app.statusFilter = chip.dataset.status;
+    renderSidebar();
+    renderCatalog();
+  });
+  $('#categoryList').addEventListener('click', (e) => {
+    const item = e.target.closest('[data-cat]');
+    if (!item) return;
+    app.category = item.dataset.cat;
+    renderSidebar();
+    renderCatalog();
+  });
+
+  $('#slotGrid').addEventListener('click', (e) => {
+    const chk = e.target.closest('[data-check]');
+    if (chk) {
+      e.stopPropagation();
+      if (chk.checked) app.checkedIds.add(chk.dataset.check);
+      else app.checkedIds.delete(chk.dataset.check);
+      return;
+    }
+    const card = e.target.closest('[data-slot]');
+    if (!card) return;
+    app.selectedSlotId = card.dataset.slot;
+    app.frameIdx = 0;
+    app.activeAssetIdx = 0;
+    app._zoomTouched = false;
+    renderCatalog();
+    renderInspector();
+  });
+
+  $('#btnSelectVisible').addEventListener('click', () => {
+    const vis = getFilteredSlots();
+    const allChecked = vis.every((s) => app.checkedIds.has(s.id));
+    for (const s of vis) {
+      if (allChecked) app.checkedIds.delete(s.id);
+      else app.checkedIds.add(s.id);
+    }
+    renderCatalog();
+  });
+
+  const batchStatus = async (status) => {
+    const ids = [...app.checkedIds];
+    if (!ids.length) return toast('먼저 체크박스로 슬롯을 선택하세요', 'error');
+    if (app.staticMode) {
+      for (const id of ids) updateStaticSlot(id, { status, artistLocked: status === 'approved' });
+      app.checkedIds.clear();
+      toast(`${ids.length}개 슬롯을 '${STATUS_META[status].label}'(으)로 변경했습니다.`, 'success');
+      renderAll();
+      return;
+    }
+    const res = await api('./api/batch/status', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ slotIds: ids, status }),
+    });
+    app.checkedIds.clear();
+    toast(`${res.changed}개 슬롯을 '${STATUS_META[status].label}'(으)로 변경했습니다.`, 'success');
+    await refreshState();
+  };
+  $('#btnBatchTodo').addEventListener('click', () => batchStatus('todo'));
+  $('#btnBatchKeep').addEventListener('click', () => batchStatus('keep'));
+
+  $('#btnInitTemplates').addEventListener('click', async () => {
+    toast('가드레일 .aseprite 템플릿을 일괄 생성 중...', 'info');
+    const res = await api('./api/batch/init-templates', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    toast(`${res.created}개 .aseprite 템플릿 준비 완료!`, 'success');
+    await refreshState();
+  });
+
+  $('#btnLaunchGame').addEventListener('click', async () => {
+    if (app.staticMode) return toast('현재 GitHub Pages 라이브 모드입니다. 게임 실시간 핫리로드는 로컬 PC에서 art-studio.cmd 실행 시 사용 가능합니다.', 'info');
+    try {
+      await api('./api/game/launch', { method: 'POST' });
+      toast('게임을 실행했습니다. 잠시 후 자동으로 연결됩니다.', 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  });
+  $('#btnPingGame').addEventListener('click', async () => {
+    const res = await api('./api/remote', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cmd: 'ping' }),
+    });
+    toast(res.ok ? `게임 연결 확인됨! (${(res.commands || []).length}개 명령 활성)` : res.error, res.ok ? 'success' : 'error');
+    refreshState();
+  });
+
+  $('#btnSettings').addEventListener('click', () => {
+    const s = app.state;
+    $('#settingAsePath').value = s.settings?.asepritePath || '';
+    $('#settingAutoApply').checked = Boolean(s.settings?.autoApplyOnPass);
+    $('#settingAutoAlpha').checked = Boolean(s.settings?.autoFixAlpha);
+    $('#settingAutoPalette').checked = Boolean(s.settings?.autoFixPalette);
+    $('#paletteCount').textContent = String(s.palette.length);
+    $('#paletteSwatches').innerHTML = s.palette
+      .map((hex) => `<div class="swatch" style="background:#${hex}" title="#${hex}"></div>`).join('');
+    $('#settingsModal').classList.remove('hidden');
+  });
+  $('#btnSaveSettings').addEventListener('click', async () => {
+    if (app.staticMode) {
+      $('#settingsModal').classList.add('hidden');
+      return toast('라이브 웹 모드에서는 잠금 팔레트 열람 전용입니다.', 'info');
+    }
+    await api('./api/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        asepritePath: $('#settingAsePath').value.trim(),
+        autoApplyOnPass: $('#settingAutoApply').checked,
+        autoFixAlpha: $('#settingAutoAlpha').checked,
+        autoFixPalette: $('#settingAutoPalette').checked,
+      }),
+    });
+    $('#settingsModal').classList.add('hidden');
+    toast('설정이 저장되었습니다.', 'success');
+    await refreshState();
+  });
+
+  $('#btnExportKit').addEventListener('click', () => $('#exportKitModal').classList.remove('hidden'));
+  $('#btnConfirmExportKit').addEventListener('click', async () => {
+    const scope = document.querySelector('input[name="kitScope"]:checked')?.value || 'todo';
+    if (app.staticMode) {
+      $('#exportKitModal').classList.add('hidden');
+      return exportStaticKit(scope);
+    }
+    const body = scope === 'todo'
+      ? { statuses: ['todo', 'wip'] }
+      : scope === 'selected'
+        ? { slotIds: [...app.checkedIds] }
+        : {};
+    try {
+      const res = await api('./api/kit/export', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const nameMatch = cd.match(/filename="([^"]+)"/);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = nameMatch ? nameMatch[1] : 'art-kit.zip';
+      a.click();
+      URL.revokeObjectURL(a.href);
+      $('#exportKitModal').classList.add('hidden');
+      toast(`Art Kit ZIP 생성 완료! (${res.headers.get('x-kit-slots') || ''}슬롯)`, 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  });
+
+  $('#btnImportKit').addEventListener('click', () => {
+    if (app.staticMode) return toast('라이브 웹에서는 개별 슬롯 드롭존에 .aseprite / .png를 직접 드롭해 검수하세요. ZIP 일괄 반입은 로컬 Art Studio에서 지원합니다.', 'info');
+    $('#kitFileInput').click();
+  });
+  $('#kitFileInput').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    try {
+      const res = await api('./api/kit/import', { method: 'POST', body: await file.arrayBuffer() });
+      bustCache();
+      toast(`Art Kit 반입 완료: 통과 ${res.passed}건 / 차단 ${res.rejected}건 (검수대기 탭에서 승인하세요)`, res.rejected ? 'error' : 'success');
+      app.mode = 'review';
+      app.statusFilter = 'review';
+      await refreshState();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $$('[data-close-modal]').forEach((b) =>
+    b.addEventListener('click', () => $(`#${b.dataset.closeModal}`).classList.add('hidden')),
+  );
+
+  setInterval(() => {
+    app.blinkToggle = !app.blinkToggle;
+    const slot = currentSlot();
+    if (app.view === 'catalog' && slot) {
+      if (app.playing && slot.expectedFrames > 1) {
+        app.frameIdx = (app.frameIdx + 1) % slot.expectedFrames;
+        drawInspectorCanvases();
+      } else if (app.compareMode === 'blink') {
+        drawInspectorCanvases();
+      }
+    }
+    if (app.view === 'wear-sim' && $('#simPlayAnim')?.checked) {
+      app.simFrame++;
+      drawCrowWearSim();
+    }
+  }, 320);
+}
+
+initEvents();
+detectAndBoot();
