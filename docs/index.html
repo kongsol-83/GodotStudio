@@ -124,6 +124,14 @@
               <label class="check"><input type="checkbox" id="simShowAnchors" checked /> 앵커 점 표시</label>
               <label class="check"><input type="checkbox" id="simPlayAnim" checked /> 애니메이션 재생</label>
             </div>
+            <div class="sim-row">
+              <label class="check"><input type="checkbox" id="simFlipX" /> 좌우 반전</label>
+              <label class="check"><input type="checkbox" id="simBounceMotion" /> 인게임 바운스 액팅</label>
+            </div>
+            <div class="sim-row">
+              <button class="btn btn-sm btn-ghost" id="btnSimPrev" type="button">◀ 이전 프레임</button>
+              <button class="btn btn-sm btn-ghost" id="btnSimNext" type="button">다음 프레임 ▶</button>
+            </div>
             <div class="sim-actions">
               <button class="btn btn-accent" id="btnApplyWearToGame">🎮 실행 중인 게임에 이 착장 적용</button>
               <button class="btn btn-ghost" id="btnResetWearSim">착장 초기화</button>
@@ -169,7 +177,8 @@
             </label>
             <div class="sim-row">
               <label class="check"><input type="checkbox" id="simBuyerShowBack" checked /> 흥정 배경 표시</label>
-              <label class="check"><input type="checkbox" id="simBuyerShowFace" checked /> 표정 오버레이</label>
+              <label class="check"><input type="checkbox" id="simBuyerShowFace" checked /> 표정 적용 (해제 시 기본 본체)</label>
+              <label class="check"><input type="checkbox" id="simBuyerShowCounter" checked /> 계산대 기준선</label>
             </div>
             <div class="sim-actions">
               <button class="btn btn-accent" id="btnOpenBuyerInGame">🎮 게임에서 이 상인 흥정창 열기</button>
@@ -178,10 +187,15 @@
           <div class="sim-stage">
             <div class="dual-preview-box">
               <div class="preview-card dark wide">
-                <div class="preview-tag">COMPOSITE (2x)</div>
+                <div class="preview-tag">COMPOSITE (2x · 인게임 Z-순서)</div>
                 <canvas id="simBuyerCanvas" width="312" height="304"></canvas>
               </div>
+              <div class="preview-card light">
+                <div class="preview-tag">LIGHT BG (투명 외곽선 검수)</div>
+                <canvas id="simBuyerCanvasLight" width="224" height="224"></canvas>
+              </div>
             </div>
+            <div class="anchor-readout" id="simBuyerReadout"></div>
           </div>
         </div>
       </section>

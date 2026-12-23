@@ -58,6 +58,21 @@ export function loadContract(project) {
   const contractFile = path.join(project.gdd, 'art', 'art-studio.contract.json');
 
   const assetRows = readCsvObjects(assetsFile);
+  const uiMap = new Map();
+  for (const r of readCsvObjects(path.join(project.data, 'ui.csv'))) {
+    if (r.key) uiMap.set(r.key, r.value);
+  }
+  const uiNum = (key, fallback) => {
+    const raw = uiMap.get(key);
+    const n = raw !== undefined && raw !== '' ? Number(raw) : NaN;
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const haggleLayerOffset = {
+    left: uiNum('ui.haggle.art_layer_left', 4),
+    top: uiNum('ui.haggle.art_layer_top', 14),
+  };
+  const haggleTailTuck = uiNum('ui.haggle.art_tail_tuck', 6);
+  const haggleTailShift = uiNum('ui.haggle.cat_tail_shift', 8);
   const assetsById = new Map();
   for (const r of assetRows) {
     if (!r.id || r.kind !== 'image') continue;
@@ -186,13 +201,52 @@ export function loadContract(project) {
       const cols = rule.assetColumns ?? ['asset_0', 'asset_1', 'asset_2'];
       const tagNames = rule.frameNames ?? ['normal', 'blink', 'happy'];
 
+      const anchorsCsvName = rule.anchorsCsv || (existsSync(path.join(project.data, 'evolution_anchors.csv')) ? 'evolution_anchors.csv' : '');
+      const anchorByEvoFrame = new Map();
+      const anchorByAsset = new Map();
+      if (anchorsCsvName) {
+        for (const ar of readCsvObjects(path.join(project.data, anchorsCsvName))) {
+          const parsed = {
+            rowId: ar.id,
+            anchors: {
+              head: { x: Number(ar.head_x ?? -1), y: Number(ar.head_y ?? -1) },
+              neck: { x: Number(ar.neck_x ?? -1), y: Number(ar.neck_y ?? -1) },
+              feet: { x: Number(ar.feet_x ?? -1), y: Number(ar.feet_y ?? -1) },
+              footL: Number(ar.foot_l_x ?? -1),
+              footR: Number(ar.foot_r_x ?? -1),
+              hold: { x: Number(ar.hold_x ?? -1), y: Number(ar.hold_y ?? -1) },
+            },
+          };
+          if (ar.evolution) anchorByEvoFrame.set(`${ar.evolution}|${Number(ar.frame ?? 0)}`, parsed);
+          if (ar.asset) anchorByAsset.set(ar.asset, parsed);
+        }
+      }
+
       for (const r of rows) {
         const frames = [];
+        const isBaby = r.id === 'evo_01_crow' || r.id === 'evo_02_chip';
         for (let i = 0; i < cols.length; i++) {
           const aid = r[cols[i]];
           const asset = assetsById.get(aid);
           if (!asset) continue;
-          frames.push({ assetId: aid, tag: tagNames[i] ?? `f${i}`, durationMs: 400 });
+          const ar = anchorByEvoFrame.get(`${r.id}|${i}`) ?? anchorByAsset.get(aid) ?? null;
+          const cx = Math.floor(asset.width / 2);
+          const dy = i === 0 ? 0 : i === 1 ? -1 : -2;
+          const fallbackAnchors = {
+            head: { x: cx, y: Math.max(0, (isBaby ? 22 : 8) + (r.id === 'evo_01_crow' && i === 1 ? 1 : dy)) },
+            neck: { x: cx, y: Math.max(0, (isBaby ? 33 : 24) + (r.id === 'evo_01_crow' && i === 1 ? 0 : dy)) },
+            feet: { x: cx, y: Math.max(0, asset.height - 1 + dy) },
+            footL: -1,
+            footR: -1,
+            hold: { x: -1, y: -1 },
+          };
+          frames.push({
+            rowId: ar?.rowId ?? '',
+            assetId: aid,
+            tag: tagNames[i] ?? `f${i}`,
+            durationMs: 400,
+            anchors: ar?.anchors ?? fallbackAnchors,
+          });
         }
         if (!frames.length) continue;
         const firstAsset = assetsById.get(frames[0].assetId);
@@ -204,6 +258,7 @@ export function loadContract(project) {
           label: `${displayName} (${r.id})`,
           category: rule.category,
           format: 'evolution_set',
+          anchorsCsv: anchorsCsvName,
           evolutionId: r.id,
           tier: r.tier ?? '',
           canvas: { width: firstAsset.width, height: firstAsset.height },
@@ -333,6 +388,8 @@ export function loadContract(project) {
               remoteAction: { cmd: 'preview.haggle', args: { buyer: packKey } },
             });
           } else {
+            const bodyRow = list.find((r) => (r[rule.layerColumn] ?? '') === 'body');
+            const bodyAssetId = bodyRow ? (bodyRow[rule.assetColumn] ?? '') : '';
             const parts = bucket.items.map((it) => ({
               assetId: it.assetId,
               layerName: it.partName,
@@ -346,6 +403,10 @@ export function loadContract(project) {
               format: 'layered_pack_layers',
               pack: packKey,
               packRole: 'parts',
+              bodyAssetId,
+              layerOffset: { ...haggleLayerOffset },
+              tailTuck: haggleTailTuck,
+              zOrder: ['tail', 'body', 'ledger'],
               canvas: { width: bucket.width, height: bucket.height },
               expectedFrames: 1,
               requiredLayers: parts.map((p) => p.layerName),
@@ -492,28 +553,19 @@ export function loadContract(project) {
     ? anchorLooks
     : slots
         .filter((s) => s.format === 'evolution_set')
-        .map((s) => {
-          const cx = Math.floor(s.canvas.width / 2);
-          const isBaby = s.evolutionId === 'evo_01_crow' || s.evolutionId === 'evo_02_chip';
-          const defaultAnchors = {
-            head: { x: cx, y: isBaby ? 20 : 8 },
-            neck: { x: cx, y: isBaby ? 33 : 24 },
-            feet: { x: cx, y: s.canvas.height - 1 },
-            hold: { x: -1, y: -1 },
-          };
-          return {
-            slotId: s.id,
-            look: s.evolutionId || s.id,
-            label: s.label,
-            width: s.canvas.width,
-            height: s.canvas.height,
-            frames: (s.frames ?? []).map((f) => ({
-              assetId: f.assetId,
-              tag: f.tag,
-              anchors: defaultAnchors,
-            })),
-          };
-        });
+        .map((s) => ({
+          slotId: s.id,
+          look: s.evolutionId || s.id,
+          label: s.label,
+          width: s.canvas.width,
+          height: s.canvas.height,
+          frames: (s.frames ?? []).map((f) => ({
+            rowId: f.rowId ?? '',
+            assetId: f.assetId,
+            tag: f.tag,
+            anchors: f.anchors,
+          })),
+        }));
 
   const buyerPacks = [];
   const packNames = [...new Set(slots.filter((s) => s.pack).map((s) => s.pack))];
@@ -521,9 +573,19 @@ export function loadContract(project) {
     const partsSlot = slots.find((s) => s.pack === pack && s.format === 'layered_pack_layers');
     const facesSlot = slots.find((s) => s.pack === pack && (s.packRole === 'portrait' || s.packRole === 'face'));
     const backSlot = slots.find((s) => s.pack === pack && s.format === 'single');
+    const bodyAssetId =
+      partsSlot?.bodyAssetId ||
+      facesSlot?.frames?.find((f) => f.tag === 'idle')?.assetId ||
+      facesSlot?.frames?.[0]?.assetId ||
+      '';
     buyerPacks.push({
       pack,
       backAssetId: backSlot?.assetIds[0] ?? '',
+      bodyAssetId,
+      layerOffset: { ...haggleLayerOffset },
+      tailTuck: haggleTailTuck,
+      tailShift: haggleTailShift,
+      zOrder: ['back', 'tail', 'body', 'ledger'],
       parts: partsSlot?.parts ?? [],
       faces: facesSlot?.frames ?? [],
     });

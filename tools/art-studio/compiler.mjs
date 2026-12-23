@@ -179,21 +179,29 @@ export function buildTemplateAseprite(project, contract, slot) {
   }
 
   if (slot.format === 'evolution_set' || slot.format === 'layered_pack_frames') {
+    const withAnchors = slot.format === 'evolution_set' && Boolean(slot.frames?.some((f) => f.anchors));
+    if (withAnchors) palette.push('ff00ff', '00ffff', '00ff00', 'ffff00');
     const layers = [
       { name: '_REF_ORIGINAL', visible: true, editable: false, lockedMovement: true, opacity: 96 },
       { name: '_GUIDE_SAFE', visible: true, editable: false, lockedMovement: true, opacity: 140 },
       { name: 'ART', visible: true, editable: true, lockedMovement: false, opacity: 255 },
+      ...(withAnchors ? [{ name: '_ANCHORS', visible: true, editable: true, lockedMovement: false, opacity: 220 }] : []),
     ];
     const frames = slot.frames.map((f) => {
       const refImg = getOriginalImage(project, contract, f.assetId, width, height);
       const liveImg = getLiveImage(contract, f.assetId, width, height);
+      const cels = [
+        { layerIndex: 0, width, height, data: refImg.data },
+        { layerIndex: 1, width, height, data: guideImg.data },
+        { layerIndex: 2, width, height, data: liveImg.data },
+      ];
+      if (withAnchors) {
+        const anchorImg = buildAnchorLayerImage(width, height, f.anchors);
+        cels.push({ layerIndex: 3, width, height, data: anchorImg.data });
+      }
       return {
         durationMs: f.durationMs ?? 400,
-        cels: [
-          { layerIndex: 0, width, height, data: refImg.data },
-          { layerIndex: 1, width, height, data: guideImg.data },
-          { layerIndex: 2, width, height, data: liveImg.data },
-        ],
+        cels,
       };
     });
     const tags = slot.frames.map((f, idx) => ({
@@ -207,31 +215,79 @@ export function buildTemplateAseprite(project, contract, slot) {
   }
 
   if (slot.format === 'layered_pack_layers') {
+    const offX = Number(slot.layerOffset?.left ?? 4);
+    const offY = Number(slot.layerOffset?.top ?? 14);
+    const bodyAsset = slot.bodyAssetId ? contract.assetsById.get(slot.bodyAssetId) : null;
+    const bodyRefImg = makeImage(width, height);
+    if (bodyAsset) {
+      const liveBody = getLiveImage(contract, bodyAsset.id, bodyAsset.width, bodyAsset.height);
+      blitRect(bodyRefImg, liveBody, offX, offY);
+    }
+
+    // Guide overlay: body frame (left, top, 79x82), left safe line x=7, counter baseline y=height-1
+    const layerGuide = buildSafeGuideImage({
+      ...slot,
+      safeMargin: 0,
+      bottomBaseline: true,
+    });
+    if (bodyAsset) {
+      const bx0 = offX;
+      const by0 = offY;
+      const bx1 = Math.min(width - 1, offX + bodyAsset.width - 1);
+      const by1 = Math.min(height - 1, offY + bodyAsset.height - 1);
+      for (let x = bx0; x <= bx1; x += 2) {
+        setPixel(layerGuide, x, by0, 71, 244, 233, 160);
+        setPixel(layerGuide, x, by1, 71, 244, 233, 160);
+      }
+      for (let y = by0; y <= by1; y += 2) {
+        setPixel(layerGuide, bx0, y, 71, 244, 233, 160);
+        setPixel(layerGuide, bx1, y, 71, 244, 233, 160);
+      }
+    }
+    for (let y = Math.floor(height * 0.6); y < height; y += 2) {
+      setPixel(layerGuide, 7, y, 253, 214, 54, 170);
+    }
+
+    // Bottom-to-top Z-stack mirrors in-game: _GUIDE_SAFE -> tail_* -> _REF_BODY -> ledger_*
+    const backParts = slot.parts.filter((p) => p.layerRole === 'tail' || (p.layerRole !== 'ledger' && p.layerRole !== 'body'));
+    const frontParts = slot.parts.filter((p) => p.layerRole === 'ledger' || p.layerRole === 'body');
+
     const layers = [
-      { name: '_REF_ORIGINAL', visible: true, editable: false, lockedMovement: true, opacity: 96 },
       { name: '_GUIDE_SAFE', visible: true, editable: false, lockedMovement: true, opacity: 140 },
     ];
     const cels = [
-      {
-        layerIndex: 0,
-        width,
-        height,
-        data: getOriginalImage(project, contract, slot.parts[0].assetId, width, height).data,
-      },
-      { layerIndex: 1, width, height, data: guideImg.data },
+      { layerIndex: 0, width, height, data: layerGuide.data },
     ];
-    slot.parts.forEach((part, idx) => {
+
+    const pushPart = (part) => {
       const layerIndex = layers.length;
       layers.push({
         name: part.layerName,
-        visible: idx === 0 || part.layerRole === 'body' || part.stateRole === 'rest' || part.stateRole === 'open',
+        visible: part.layerRole === 'body' || part.stateRole === 'rest' || part.stateRole === 'open',
         editable: true,
         lockedMovement: false,
         opacity: 255,
       });
       const liveImg = getLiveImage(contract, part.assetId, width, height);
       cels.push({ layerIndex, width, height, data: liveImg.data });
-    });
+    };
+
+    for (const p of backParts) pushPart(p);
+
+    if (bodyAsset) {
+      const refIdx = layers.length;
+      layers.push({
+        name: '_REF_BODY',
+        visible: true,
+        editable: false,
+        lockedMovement: true,
+        opacity: 150,
+      });
+      cels.push({ layerIndex: refIdx, width, height, data: bodyRefImg.data });
+    }
+
+    for (const p of frontParts) pushPart(p);
+
     return encodeAseprite({ width, height, palette, layers, frames: [{ durationMs: 250, cels }], tags: [] });
   }
 
@@ -347,6 +403,7 @@ export function compileAsepriteBuffer(project, contract, slot, aseBuf, options =
       }
     }
   } else if (slot.format === 'evolution_set' || slot.format === 'layered_pack_frames') {
+    const hasAnchorsLayer = slot.format === 'evolution_set' && ase.layers.some((l) => l.name.toLowerCase() === '_anchors');
     const count = Math.min(ase.frames.length, slot.frames.length);
     for (let i = 0; i < count; i++) {
       const fMeta = slot.frames[i];
@@ -360,6 +417,13 @@ export function compileAsepriteBuffer(project, contract, slot, aseBuf, options =
         image: img,
         pngBuffer: encodePng(img),
       });
+      if (hasAnchorsLayer && fMeta.rowId) {
+        const anchorImg = compositeFrame(ase, i, { onlyLayer: '_anchors', includeHidden: true, ignoreLayerOpacity: true });
+        const found = extractAnchorsFromImage(anchorImg);
+        if (Object.keys(found).length > 0) {
+          anchorUpdates.push({ rowId: fMeta.rowId, anchors: found });
+        }
+      }
     }
   } else if (slot.format === 'layered_pack_layers') {
     for (const part of slot.parts) {
@@ -498,8 +562,9 @@ export function applyCompiledOutputs(project, slot, compiled, { stageOnly = fals
     written.push({ assetId: out.assetId, file: out.pngPath, staged: false });
   }
 
-  const csvSynced = slot.csv
-    ? syncCrowLooksCsv(project, slot.csv, compiled.anchorUpdates, compiled.durationUpdates)
+  const targetCsv = slot.anchorsCsv || slot.csv;
+  const csvSynced = targetCsv
+    ? syncCrowLooksCsv(project, targetCsv, compiled.anchorUpdates, compiled.durationUpdates)
     : false;
 
   pingAssetReload(project, compiled.outputs.map((o) => o.assetId), `compile:${slot.id}`);
@@ -523,10 +588,11 @@ export function promoteStagedSlot(project, contract, slot) {
 
   let csvSynced = false;
   const metaPath = path.join(stageDir, 'meta-updates.json');
-  if (slot.csv && existsSync(metaPath)) {
+  const targetCsv = slot.anchorsCsv || slot.csv;
+  if (targetCsv && existsSync(metaPath)) {
     try {
       const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
-      csvSynced = syncCrowLooksCsv(project, slot.csv, meta.anchorUpdates ?? [], meta.durationUpdates ?? []);
+      csvSynced = syncCrowLooksCsv(project, targetCsv, meta.anchorUpdates ?? [], meta.durationUpdates ?? []);
     } catch {}
   }
 

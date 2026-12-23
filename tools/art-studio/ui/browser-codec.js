@@ -197,7 +197,7 @@ export async function decodeAsepriteBrowser(arrayBuffer) {
   return { width, height, colorDepth, palette, layers, tags, frames };
 }
 
-export function compositeAseFrameBrowser(ase, frameIndex, { excludePrefixes = ['_'], onlyLayer = null, includeHidden = false } = {}) {
+export function compositeAseFrameBrowser(ase, frameIndex, { excludePrefixes = ['_'], onlyLayer = null, includeHidden = false, ignoreLayerOpacity = false } = {}) {
   const out = { width: ase.width, height: ase.height, data: new Uint8Array(ase.width * ase.height * 4) };
   const frame = ase.frames[frameIndex];
   if (!frame) return out;
@@ -211,7 +211,8 @@ export function compositeAseFrameBrowser(ase, frameIndex, { excludePrefixes = ['
       if (excludePrefixes.some((p) => layer.name.startsWith(p))) continue;
       if (!includeHidden && !layer.visible) continue;
     }
-    const mult = (layer.opacity * cel.opacity) / (255 * 255);
+    const layerOpacity = ignoreLayerOpacity ? 255 : layer.opacity;
+    const mult = (layerOpacity * cel.opacity) / (255 * 255);
     for (let cy = 0; cy < cel.height; cy++) {
       const dy = cel.y + cy;
       if (dy < 0 || dy >= ase.height) continue;
@@ -339,6 +340,31 @@ export async function pngBlobToRgba(blob) {
   return { width: id.width, height: id.height, data: new Uint8Array(id.data) };
 }
 
+const ANCHOR_MARKER_COLORS_BROWSER = {
+  head: [255, 0, 255],
+  neck: [0, 255, 255],
+  feet: [0, 255, 0],
+  hold: [255, 255, 0],
+};
+
+export function extractAnchorsBrowser(img) {
+  const found = {};
+  const { width, height, data } = img;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4;
+      if (data[at + 3] < 128) continue;
+      const r = data[at], g = data[at + 1], b = data[at + 2];
+      for (const [key, [mr, mg, mb]] of Object.entries(ANCHOR_MARKER_COLORS_BROWSER)) {
+        if (Math.abs(r - mr) <= 12 && Math.abs(g - mg) <= 12 && Math.abs(b - mb) <= 12) {
+          found[key] = { x, y };
+        }
+      }
+    }
+  }
+  return found;
+}
+
 export function validateAndExtractAseBrowser(slot, ase, palette, { fixAlpha = false, fixPalette = false } = {}) {
   const rejects = [];
   const warnings = [];
@@ -354,8 +380,17 @@ export function validateAndExtractAseBrowser(slot, ase, palette, { fixAlpha = fa
       rejects.push({ code: 'MISSING_LAYER', message: `필수 레이어 누락: "${req}"` });
     }
   }
+  if (slot.requiredTags?.length) {
+    const tagNames = new Set((ase.tags ?? []).map((t) => t.name.toLowerCase()));
+    for (const reqTag of slot.requiredTags) {
+      if (!tagNames.has(reqTag.toLowerCase())) {
+        rejects.push({ code: 'MISSING_TAG', message: `필수 애니메이션 태그 누락: "${reqTag}" 태그가 필요합니다` });
+      }
+    }
+  }
 
   const outputs = {};
+  const anchorUpdates = {};
   const maybeFix = (im) => (fixAlpha || fixPalette ? autoFixRgbaBrowser(im, palette, { fixAlpha, fixPalette }) : im);
   const stats = [];
 
@@ -381,16 +416,22 @@ export function validateAndExtractAseBrowser(slot, ase, palette, { fixAlpha = fa
     outputs[slot.assetIds[0]] = rgbaToDataUrl(sheet);
   } else if (slot.format === 'layered_pack_layers') {
     for (const part of slot.parts ?? []) {
-      const im = maybeFix(compositeAseFrameBrowser(ase, 0, { onlyLayer: part.layerName, includeHidden: true }));
+      const im = maybeFix(compositeAseFrameBrowser(ase, 0, { onlyLayer: part.layerName, includeHidden: true, ignoreLayerOpacity: true }));
       stats.push(inspectRgbaBrowser(im, palette));
       outputs[part.assetId] = rgbaToDataUrl(im);
     }
   } else if (slot.frames?.length) {
+    const hasAnchors = layerNames.has('_anchors');
     const count = Math.min(ase.frames.length, slot.frames.length);
     for (let i = 0; i < count; i++) {
       const im = maybeFix(compositeAseFrameBrowser(ase, i, { excludePrefixes: ['_'] }));
       stats.push(inspectRgbaBrowser(im, palette, { margin: slot.safeMargin ?? 0, expectBottomBaseline: Boolean(slot.bottomBaseline) }));
       outputs[slot.frames[i].assetId] = rgbaToDataUrl(im);
+      if (hasAnchors) {
+        const ancImg = compositeAseFrameBrowser(ase, i, { onlyLayer: '_anchors', includeHidden: true, ignoreLayerOpacity: true });
+        const found = extractAnchorsBrowser(ancImg);
+        if (Object.keys(found).length > 0) anchorUpdates[slot.frames[i].assetId] = found;
+      }
     }
   } else {
     const im = maybeFix(compositeAseFrameBrowser(ase, 0, { excludePrefixes: ['_'] }));
@@ -401,13 +442,15 @@ export function validateAndExtractAseBrowser(slot, ase, palette, { fixAlpha = fa
   const semi = stats.reduce((s, x) => s + x.semiAlphaCount, 0);
   const offP = stats.reduce((s, x) => s + x.offPaletteCount, 0);
   const marg = stats.reduce((s, x) => s + x.marginViolations, 0);
+  const floating = stats.filter((x) => x.baselineFloating).length;
   const opaque = stats.reduce((s, x) => s + x.opaqueCount, 0);
   if (opaque === 0) rejects.push({ code: 'EMPTY_CANVAS', message: '편집 레이어에 그려진 픽셀이 없습니다' });
   if (semi > 0) warnings.push({ code: 'SEMI_ALPHA', fixable: true, count: semi, message: `반투명 알파 픽셀 ${semi}개 감지 — 원클릭 보정 가능` });
   if (offP > 0 && palette.length > 0) warnings.push({ code: 'OFF_PALETTE', fixable: true, count: offP, message: `잠금 팔레트(${palette.length}색) 외 색상 ${offP}px 감지 — 원클릭 팔레트 스냅 가능` });
   if (marg > 0) warnings.push({ code: 'MARGIN_CLIP', fixable: false, count: marg, message: `안전 여백(${slot.safeMargin}px) 침범 ${marg}px` });
+  if (floating > 0) warnings.push({ code: 'BASELINE_FLOAT', fixable: false, count: floating, message: `하단 기준선(y=${slot.canvas.height - 1})에 닿지 않고 떠 있는 프레임 ${floating}개 감지` });
 
-  return { report: { ok: rejects.length === 0, rejects, warnings, metrics: {} }, outputs };
+  return { report: { ok: rejects.length === 0, rejects, warnings, metrics: {} }, outputs, anchorUpdates };
 }
 
 // Pure JS Store ZIP builder for client-side Art Kit export on GitHub Pages

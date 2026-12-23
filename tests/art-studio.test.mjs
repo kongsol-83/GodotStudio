@@ -15,6 +15,7 @@ import {
 } from '../tools/art-studio/compiler.mjs';
 import { loadContract } from '../tools/art-studio/contract.mjs';
 import { createSalt, decryptBuffer, deriveKey, encryptBuffer } from '../tools/art-studio/crypto.mjs';
+import { inspectImagePixels } from '../tools/art-studio/guardrail.mjs';
 import { exportArtKit, importArtKit } from '../tools/art-studio/kit.mjs';
 import { publishStaticSite } from '../tools/art-studio/publish.mjs';
 import { createArtStudioServer } from '../tools/art-studio/server.mjs';
@@ -193,18 +194,102 @@ test('zip codec round-trips UTF-8 paths and binary buffers with CRC verification
   assert.equal(entries[1].data.toString('utf8'), 'hello');
 });
 
-test('crow-hoard contract covers all 372 assets with evo_01_crow first and zero legacy crow_looks or misc orphans', () => {
+test('crow-hoard contract covers all 383 assets with evo_01_crow first, buyerPacks SSOT, and zero legacy ghosts', () => {
   const p = requireProject('crow-hoard');
   const c = loadContract(p);
-  assert.equal(c.totalAssets, 372);
+  assert.equal(c.totalAssets, 383);
   assert.equal(c.palette.length, 38);
   assert.equal(c.slotsById.size, c.slots.length, 'all slot IDs must be unique');
   assert.equal(c.slots.filter((s) => s.category === 'misc').length, 0, 'zero misc orphans in crow-hoard');
   assert.equal(c.slots.filter((s) => s.category === 'crow_looks').length, 0, 'legacy 24x24 crow_looks must be removed');
+  for (const legacy of ['cat_ears_up', 'cat_ears_fold', 'cat_ears_flat', 'cat_face_none']) {
+    assert.equal(c.assetsById.has(legacy), false, `legacy unused asset ${legacy} must be removed`);
+  }
   assert.equal(c.slots[0]?.id, 'evo_evo_01_crow', 'default first slot must be evo_01_crow');
 
   const covered = new Set(c.slots.flatMap((s) => s.assetIds));
   assert.equal(covered.size, c.totalAssets, 'every single PNG in assets.csv must belong to a slot');
+
+  // Verify buyerPacks SSOT matches game/data/ui.csv and zero semi-alpha on all 10 ledgers
+  const uiRows = new Map(
+    readFileSync(path.join(p.data, 'ui.csv'), 'utf8')
+      .split(/\r?\n/)
+      .slice(1)
+      .filter(Boolean)
+      .map((line) => {
+        const [k, v] = line.split(',');
+        return [k, Number(v)];
+      }),
+  );
+  assert.equal(c.simulator.buyerPacks.length, 5, 'must expose all 5 buyer packs');
+  for (const bp of c.simulator.buyerPacks) {
+    assert.ok(bp.bodyAssetId && c.assetsById.has(bp.bodyAssetId), `${bp.pack} must expose valid bodyAssetId`);
+    assert.deepEqual(bp.layerOffset, {
+      left: uiRows.get('ui.haggle.art_layer_left'),
+      top: uiRows.get('ui.haggle.art_layer_top'),
+    }, `${bp.pack} layerOffset must match ui.csv`);
+    assert.equal(bp.tailTuck, uiRows.get('ui.haggle.art_tail_tuck'), `${bp.pack} tailTuck must match ui.csv`);
+    assert.deepEqual(bp.zOrder, ['back', 'tail', 'body', 'ledger'], `${bp.pack} must lock Z-order with ledger in front`);
+    for (const ledgerPart of bp.parts.filter((pt) => pt.layerRole === 'ledger')) {
+      const asset = c.assetsById.get(ledgerPart.assetId);
+      const img = decodePng(readFileSync(asset.absPath), ledgerPart.assetId);
+      const stat = inspectImagePixels(img, c.palette);
+      assert.equal(stat.semiAlphaCount, 0, `${ledgerPart.assetId} must have 0 semi-alpha pixels`);
+    }
+  }
+
+  // Verify layered_pack_layers template embeds _REF_BODY in tail < _REF_BODY < ledger Z-order and round-trips cleanly
+  const catPartsSlot = c.slotsById.get('cat_parts');
+  assert.ok(catPartsSlot && catPartsSlot.format === 'layered_pack_layers');
+  const catPartsAse = buildTemplateAseprite(p, c, catPartsSlot);
+  const catPartsDec = decodeAseprite(catPartsAse);
+  const refBodyLayer = catPartsDec.layers.find((l) => l.name === '_REF_BODY');
+  assert.ok(refBodyLayer && refBodyLayer.editable === false, 'cat_parts template must embed locked _REF_BODY');
+  const tailMaxIdx = Math.max(...catPartsDec.layers.filter((l) => l.name.startsWith('tail_')).map((l) => l.index));
+  const ledgerMinIdx = Math.min(...catPartsDec.layers.filter((l) => l.name.startsWith('ledger_')).map((l) => l.index));
+  assert.ok(tailMaxIdx < refBodyLayer.index && refBodyLayer.index < ledgerMinIdx, 'template layer order must be tail < _REF_BODY < ledger');
+  const refBodyImg = compositeFrame(catPartsDec, 0, { onlyLayer: '_REF_BODY', includeHidden: true, ignoreLayerOpacity: true });
+  let refMinX = 96, refMinY = 96;
+  for (let y = 0; y < 96; y++) {
+    for (let x = 0; x < 96; x++) {
+      if (refBodyImg.data[(y * 96 + x) * 4 + 3] > 0) {
+        if (x < refMinX) refMinX = x;
+        if (y < refMinY) refMinY = y;
+      }
+    }
+  }
+  assert.equal(refMinX, uiRows.get('ui.haggle.art_layer_left'), '_REF_BODY left must align with art_layer_left');
+  assert.equal(refMinY, uiRows.get('ui.haggle.art_layer_top'), '_REF_BODY top must align with art_layer_top');
+  const catPartsComp = compileAsepriteBuffer(p, c, catPartsSlot, catPartsAse);
+  assert.equal(catPartsComp.report.ok, true);
+  assert.equal(catPartsComp.report.warnings.filter((w) => w.code === 'SEMI_ALPHA').length, 0, 'cat_parts round-trip must have 0 SEMI_ALPHA warnings');
+  assert.equal(catPartsComp.outputs.length, 5, 'cat_parts round-trip must extract only the 5 editable parts (excluding _REF_BODY)');
+
+  // Verify per-frame animated anchors from evolution_anchors.csv across all 32 evolutions
+  assert.equal(c.simulator.crowLooks.length, 32, 'simulator must expose all 32 evolution looks');
+  const baby = c.simulator.crowLooks.find((l) => l.look === 'evo_01_crow');
+  assert.ok(baby && baby.frames.length === 3, 'evo_01_crow must have 3 frames');
+  assert.equal(baby.frames[0].anchors.feet.y, 47);
+  assert.equal(baby.frames[1].anchors.feet.y, 46, 'frame 1 feet anchor must lift with sprite');
+  assert.equal(baby.frames[2].anchors.feet.y, 45, 'frame 2 feet anchor must jump with sprite');
+  assert.ok(baby.frames[0].anchors.footL >= 0 && baby.frames[0].anchors.footR > baby.frames[0].anchors.footL, 'evo_01_crow must define split left/right leg anchors');
+  for (const look of c.simulator.crowLooks) {
+    assert.equal(look.frames.length, 3, `${look.look} must have 3 frames`);
+    assert.ok(
+      look.frames[0].anchors.feet.y > look.frames[1].anchors.feet.y &&
+      look.frames[1].anchors.feet.y > look.frames[2].anchors.feet.y,
+      `${look.look} feet.y must animate across f0->f1->f2 (got ${look.frames.map((f) => f.anchors.feet.y).join(',')})`,
+    );
+  }
+
+  // Verify evolution_set .aseprite template embeds _ANCHORS layer and compiles cleanly
+  const babySlot = c.slotsById.get('evo_evo_01_crow');
+  const babyAse = buildTemplateAseprite(p, c, babySlot);
+  const babyDec = decodeAseprite(babyAse);
+  assert.ok(babyDec.layers.some((l) => l.name === '_ANCHORS'), 'evolution_set template must embed _ANCHORS layer');
+  const babyComp = compileAsepriteBuffer(p, c, babySlot, babyAse);
+  assert.equal(babyComp.report.ok, true);
+  assert.equal(babyComp.anchorUpdates.length, 3, 'all 3 frames must round-trip _ANCHORS coordinates');
 });
 
 test('compiler round-trips single, multiframe_anchors (+CSV sync), and sheet_2row + enforces guardrails', () => {
@@ -452,5 +537,89 @@ test('Art Studio HTTP server enforces HttpOnly cookie auth when password is conf
   } finally {
     await srv.close();
     rmSync(p.root, { recursive: true, force: true });
+  }
+});
+
+test('browser-codec matches server compiler/guardrail (ignoreLayerOpacity + MISSING_TAG) and docs/ UI stays bit-identical', async () => {
+  const browserCodec = await import('../tools/art-studio/ui/browser-codec.js');
+  const p = requireProject('crow-hoard');
+  const c = loadContract(p);
+
+  // 1. ignoreLayerOpacity=true ignores layer.opacity but preserves cel.opacity identically to server aseprite-codec.mjs
+  const lowOpAseBuf = encodeAseprite({
+    width: 8,
+    height: 8,
+    palette: c.palette,
+    layers: [{ name: 'ledger_open', visible: true, editable: true, opacity: 120 }],
+    frames: [{ durationMs: 200, cels: [{ layerIndex: 0, width: 8, height: 8, opacity: 255, data: paintSolid(8, 8, [71, 244, 233, 255]).data }] }],
+    tags: [],
+  });
+  const dec = await browserCodec.decodeAsepriteBrowser(lowOpAseBuf);
+  const fullAlpha = browserCodec.compositeAseFrameBrowser(dec, 0, { onlyLayer: 'ledger_open', includeHidden: true, ignoreLayerOpacity: true });
+  assert.equal(fullAlpha.data[3], 255, 'ignoreLayerOpacity=true must preserve full alpha 255 when cel.opacity=255');
+
+  const celOpAseBuf = encodeAseprite({
+    width: 8,
+    height: 8,
+    palette: c.palette,
+    layers: [{ name: 'ledger_open', visible: true, editable: true, opacity: 120 }],
+    frames: [{ durationMs: 200, cels: [{ layerIndex: 0, width: 8, height: 8, opacity: 128, data: paintSolid(8, 8, [71, 244, 233, 255]).data }] }],
+    tags: [],
+  });
+  const srvDec = decodeAseprite(celOpAseBuf);
+  const brwDec = await browserCodec.decodeAsepriteBrowser(celOpAseBuf);
+  const srvImg = compositeFrame(srvDec, 0, { onlyLayer: 'ledger_open', includeHidden: true, ignoreLayerOpacity: true });
+  const brwImg = browserCodec.compositeAseFrameBrowser(brwDec, 0, { onlyLayer: 'ledger_open', includeHidden: true, ignoreLayerOpacity: true });
+  assert.equal(brwImg.data[3], srvImg.data[3], 'browser ignoreLayerOpacity must match server cel.opacity handling');
+  assert.equal(brwImg.data[3], 128, 'cel.opacity=128 must yield alpha=128 even when ignoreLayerOpacity=true');
+
+  // 2. validateAndExtractAseBrowser rejects missing requiredTags (MISSING_TAG)
+  const fakeSlot = {
+    canvas: { width: 8, height: 8 },
+    expectedFrames: 1,
+    requiredLayers: ['ART'],
+    requiredTags: ['loop'],
+    assetIds: ['test_asset'],
+    format: 'single',
+  };
+  const noTagBuf = encodeAseprite({
+    width: 8,
+    height: 8,
+    palette: c.palette,
+    layers: [{ name: 'ART', visible: true, editable: true }],
+    frames: [{ durationMs: 200, cels: [{ layerIndex: 0, width: 8, height: 8, data: paintSolid(8, 8, [71, 244, 233, 255]).data }] }],
+    tags: [],
+  });
+  const decNoTag = await browserCodec.decodeAsepriteBrowser(noTagBuf);
+  // Provide minimal document stub only if needed — validateAndExtractAseBrowser uses rgbaToDataUrl only when browser DOM exists
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({ putImageData() {} }),
+      toDataURL: () => 'data:image/png;base64,',
+    }),
+  };
+  const origImageData = globalThis.ImageData;
+  if (!globalThis.ImageData) {
+    globalThis.ImageData = class { constructor(d, w, h) { this.data = d; this.width = w; this.height = h; } };
+  }
+  try {
+    const res = browserCodec.validateAndExtractAseBrowser(fakeSlot, decNoTag, c.palette);
+    assert.equal(res.report.ok, false, 'missing required tag must fail validation');
+    assert.ok(res.report.rejects.some((r) => r.code === 'MISSING_TAG'), 'must report MISSING_TAG reject');
+  } finally {
+    globalThis.document = origDoc;
+    if (origImageData === undefined) delete globalThis.ImageData;
+  }
+
+  // 3. Published docs/ UI files must stay bit-identical to tools/art-studio/ui/*
+  const uiDir = path.resolve('tools/art-studio/ui');
+  const docsDir = path.resolve('docs');
+  for (const name of ['index.html', 'studio.css', 'studio.js', 'browser-codec.js']) {
+    const srcBuf = readFileSync(path.join(uiDir, name));
+    const dstBuf = readFileSync(path.join(docsDir, name));
+    assert.equal(Buffer.compare(srcBuf, dstBuf), 0, `docs/${name} must be bit-identical to tools/art-studio/ui/${name}`);
   }
 });

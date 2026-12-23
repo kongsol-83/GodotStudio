@@ -53,6 +53,7 @@ const app = {
   staticSlotOverrides: {},
   liveAssetUrls: {},     // assetId -> dataURL
   liveAssetRgba: {},     // assetId -> { width, height, data }
+  liveAnchorOverrides: {}, // assetId -> { head?, neck?, feet?, hold? }
   liveUploadedFiles: {}, // slotId -> { name, bytes: Uint8Array }
 
   // Inspector render state
@@ -66,8 +67,13 @@ const app = {
   playing: true,
   frameIdx: 0,
   sheetLayerMode: 'both',
+  layerTailState: 'rest',
+  layerLedgerState: 'open',
+  layerShowBody: true,
   activeAssetIdx: 0,
   imgCache: new Map(),
+  wearRunsCache: new Map(),
+  opaqueMaxYCache: new Map(),
 
   simFrame: 0,
 };
@@ -331,6 +337,8 @@ function loadImg(url) {
 function bustCache() {
   app.cacheBust = Date.now();
   app.imgCache.clear();
+  app.wearRunsCache.clear();
+  app.opaqueMaxYCache.clear();
 }
 
 async function detectAndBoot() {
@@ -413,6 +421,7 @@ function renderAll() {
   if (app.selectedSlotId) renderInspector();
   populateSimulators();
   populateRemote();
+  if (app.view === 'buyer-sim') drawBuyerSim();
 }
 
 async function refreshState(forceContract = false) {
@@ -681,7 +690,7 @@ function renderInspector() {
         <div style="display:flex;gap:8px;align-items:center">
           <label class="check"><input type="checkbox" id="chkGrid" ${app.showGrid ? 'checked' : ''} /> 격자</label>
           <label class="check"><input type="checkbox" id="chkGuides" ${app.showGuides ? 'checked' : ''} /> 안전선</label>
-          ${slot.format === 'multiframe_anchors' ? `<label class="check"><input type="checkbox" id="chkAnchors" ${app.showAnchors ? 'checked' : ''} /> 앵커</label>` : ''}
+          ${slot.frames?.some((f) => f.anchors) ? `<label class="check"><input type="checkbox" id="chkAnchors" ${app.showAnchors ? 'checked' : ''} /> 앵커</label>` : ''}
         </div>
       </div>
 
@@ -715,6 +724,22 @@ function renderInspector() {
             <div class="seg-group" style="margin-left:auto">
               ${[['both', '배경+전경'], ['back', 'back_stage만'], ['front', 'front_props만']]
                 .map(([k, l]) => `<button class="seg-btn ${app.sheetLayerMode === k ? 'active' : ''}" data-sheet-layer="${k}">${l}</button>`).join('')}
+            </div>` : ''}
+          ${isLayers ? `
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%">
+              <label class="check"><span>꼬리:</span>
+                <select id="inspLayerTail" style="background:var(--bg);border:1px solid var(--border);color:var(--text);padding:3px 6px;border-radius:6px;font-size:11px">
+                  <option value="">(숨김)</option>
+                  ${(slot.parts ?? []).filter((p) => p.layerRole === 'tail').map((p) => `<option value="${p.stateRole}" ${app.layerTailState === p.stateRole ? 'selected' : ''}>${p.layerName}</option>`).join('')}
+                </select>
+              </label>
+              <label class="check"><span>장부:</span>
+                <select id="inspLayerLedger" style="background:var(--bg);border:1px solid var(--border);color:var(--text);padding:3px 6px;border-radius:6px;font-size:11px">
+                  <option value="">(숨김)</option>
+                  ${(slot.parts ?? []).filter((p) => p.layerRole === 'ledger').map((p) => `<option value="${p.stateRole}" ${app.layerLedgerState === p.stateRole ? 'selected' : ''}>${p.layerName}</option>`).join('')}
+                </select>
+              </label>
+              ${slot.bodyAssetId ? `<label class="check"><input type="checkbox" id="inspLayerShowBody" ${app.layerShowBody ? 'checked' : ''} /> 본체 기준(_REF_BODY)</label>` : ''}
             </div>` : ''}
         </div>` : ''}
     </div>
@@ -797,9 +822,12 @@ async function handleStaticDrop(slot, file) {
   if (lower.endsWith('.aseprite') || lower.endsWith('.ase')) {
     const ab = await file.arrayBuffer();
     const ase = await decodeAsepriteBrowser(ab);
-    const { report, outputs } = validateAndExtractAseBrowser(slot, ase, palette);
+    const { report, outputs, anchorUpdates } = validateAndExtractAseBrowser(slot, ase, palette);
     if (report.ok) {
       for (const [aid, dataUrl] of Object.entries(outputs)) app.liveAssetUrls[aid] = dataUrl;
+      for (const [aid, anc] of Object.entries(anchorUpdates ?? {})) {
+        app.liveAnchorOverrides[aid] = { ...(app.liveAnchorOverrides[aid] ?? {}), ...anc };
+      }
       app.liveUploadedFiles[slot.id] = { name: `${slot.id}.aseprite`, bytes: new Uint8Array(ab) };
       updateStaticSlot(slot.id, { status: 'review', lastReport: report });
       bustCache();
@@ -849,8 +877,11 @@ async function handleStaticAutoFix(slot, fixAlpha, fixPalette) {
   const uploaded = app.liveUploadedFiles[slot.id];
   if (uploaded && uploaded.name.endsWith('.aseprite')) {
     const ase = await decodeAsepriteBrowser(uploaded.bytes);
-    const { report, outputs } = validateAndExtractAseBrowser(slot, ase, palette, { fixAlpha, fixPalette });
+    const { report, outputs, anchorUpdates } = validateAndExtractAseBrowser(slot, ase, palette, { fixAlpha, fixPalette });
     for (const [aid, dataUrl] of Object.entries(outputs)) app.liveAssetUrls[aid] = dataUrl;
+    for (const [aid, anc] of Object.entries(anchorUpdates ?? {})) {
+      app.liveAnchorOverrides[aid] = { ...(app.liveAnchorOverrides[aid] ?? {}), ...anc };
+    }
     updateStaticSlot(slot.id, { lastReport: report });
     bustCache();
     toast('브라우저 자동 보정 완료!', 'success');
@@ -893,6 +924,9 @@ function bindInspectorEvents(slot) {
   $('#chkGrid')?.addEventListener('change', (e) => { app.showGrid = e.target.checked; drawInspectorCanvases(); });
   $('#chkGuides')?.addEventListener('change', (e) => { app.showGuides = e.target.checked; drawInspectorCanvases(); });
   $('#chkAnchors')?.addEventListener('change', (e) => { app.showAnchors = e.target.checked; drawInspectorCanvases(); });
+  $('#inspLayerTail')?.addEventListener('change', (e) => { app.layerTailState = e.target.value; drawInspectorCanvases(); });
+  $('#inspLayerLedger')?.addEventListener('change', (e) => { app.layerLedgerState = e.target.value; drawInspectorCanvases(); });
+  $('#inspLayerShowBody')?.addEventListener('change', (e) => { app.layerShowBody = e.target.checked; drawInspectorCanvases(); });
   $('#cmpSlider')?.addEventListener('input', (e) => { app.sliderVal = Number(e.target.value); drawInspectorCanvases(); });
   $('#pngTargetAsset')?.addEventListener('change', (e) => { app.activeAssetIdx = e.target.selectedIndex; });
 
@@ -941,6 +975,7 @@ function bindInspectorEvents(slot) {
       for (const aid of slot.assetIds) {
         delete app.liveAssetUrls[aid];
         delete app.liveAssetRgba[aid];
+        delete app.liveAnchorOverrides[aid];
       }
       delete app.liveUploadedFiles[slot.id];
       updateStaticSlot(slot.id, { status: 'draft', artistLocked: false, lastReport: null });
@@ -1087,9 +1122,27 @@ async function drawInspectorCanvases() {
         }
       }
     } else if (slot.format === 'layered_pack_layers') {
-      for (const part of slot.parts ?? []) {
-        const img = await loadAssetImage(part.assetId, variant, slot.id);
-        if (img) ctx.drawImage(img, ox, oy, w * z, h * z);
+      const offX = Number(slot.layerOffset?.left ?? 4);
+      const offY = Number(slot.layerOffset?.top ?? 14);
+      const tailTuck = Number(slot.tailTuck ?? 6);
+      const tailPart = app.layerTailState
+        ? (slot.parts ?? []).find((p) => p.layerRole === 'tail' && p.stateRole === app.layerTailState)
+        : null;
+      const ledgerPart = app.layerLedgerState
+        ? (slot.parts ?? []).find((p) => p.layerRole === 'ledger' && p.stateRole === app.layerLedgerState)
+        : null;
+      // 인게임 Z-순서 100% 동일: Tail(-tailTuck, 0) -> Body(+offX, +offY) -> Ledger(0, 0)
+      if (tailPart) {
+        const tImg = await loadAssetImage(tailPart.assetId, variant, slot.id);
+        if (tImg) ctx.drawImage(tImg, ox - tailTuck * z, oy, w * z, h * z);
+      }
+      if (app.layerShowBody && slot.bodyAssetId) {
+        const bImg = await loadAssetImage(slot.bodyAssetId, 'live');
+        if (bImg) ctx.drawImage(bImg, ox + offX * z, oy + offY * z, bImg.width * z, bImg.height * z);
+      }
+      if (ledgerPart) {
+        const lImg = await loadAssetImage(ledgerPart.assetId, variant, slot.id);
+        if (lImg) ctx.drawImage(lImg, ox, oy, w * z, h * z);
       }
     } else {
       const aid = slot.frames?.[fIdx]?.assetId ?? slot.assetIds[0];
@@ -1153,11 +1206,13 @@ async function drawInspectorCanvases() {
           ctx.fillRect(ox, (h - 1) * z, w * z, Math.max(2, Math.floor(z / 2)));
         }
       }
-      if (app.showAnchors && slot.format === 'multiframe_anchors') {
-        const anchors = slot.frames?.[fIdx]?.anchors;
+      if (app.showAnchors && slot.frames?.[fIdx]?.anchors) {
+        const frameMeta = slot.frames[fIdx];
+        const anchors = resolveFrameAnchors(frameMeta);
         const colors = { head: '#ff00ff', neck: '#00ffff', feet: '#00ff00', hold: '#ffff00' };
         if (anchors) {
-          for (const [k, pt] of Object.entries(anchors)) {
+          for (const k of ['head', 'neck', 'feet', 'hold']) {
+            const pt = anchors[k];
             if (pt && pt.x >= 0 && pt.y >= 0) {
               ctx.fillStyle = colors[k];
               ctx.fillRect(ox + pt.x * z, pt.y * z, z, z);
@@ -1201,18 +1256,34 @@ function populateSimulators() {
     drawBuyerSim();
   };
   packSel.addEventListener('change', syncBuyerOptions);
-  ['#simBuyerFace', '#simBuyerTail', '#simBuyerLedger', '#simBuyerShowBack', '#simBuyerShowFace'].forEach((s) =>
+  ['#simBuyerFace', '#simBuyerTail', '#simBuyerLedger', '#simBuyerShowBack', '#simBuyerShowFace', '#simBuyerShowCounter'].forEach((s) =>
     $(s)?.addEventListener('change', drawBuyerSim),
   );
   syncBuyerOptions();
 
-  ['#simCrowLook', '#simWearHead', '#simWearNeck', '#simWearFeet', '#simShowAnchors'].forEach((s) =>
+  ['#simCrowLook', '#simWearHead', '#simWearNeck', '#simWearFeet', '#simShowAnchors', '#simFlipX', '#simBounceMotion'].forEach((s) =>
     $(s)?.addEventListener('change', drawCrowWearSim),
   );
+  $('#btnSimPrev')?.addEventListener('click', () => {
+    const chk = $('#simPlayAnim');
+    if (chk) chk.checked = false;
+    const look = app.state?.simulator?.crowLooks?.find((l) => l.look === $('#simCrowLook')?.value);
+    const len = Math.max(1, look?.frames?.length ?? 1);
+    app.simFrame = (app.simFrame - 1 + len) % len;
+    drawCrowWearSim();
+  });
+  $('#btnSimNext')?.addEventListener('click', () => {
+    const chk = $('#simPlayAnim');
+    if (chk) chk.checked = false;
+    app.simFrame++;
+    drawCrowWearSim();
+  });
   $('#btnResetWearSim').addEventListener('click', () => {
     $('#simWearHead').value = '';
     $('#simWearNeck').value = '';
     $('#simWearFeet').value = '';
+    if ($('#simFlipX')) $('#simFlipX').checked = false;
+    if ($('#simBounceMotion')) $('#simBounceMotion').checked = false;
     drawCrowWearSim();
   });
   $('#btnApplyWearToGame').addEventListener('click', async () => {
@@ -1238,12 +1309,119 @@ function populateSimulators() {
   });
 }
 
+function resolveFrameAnchors(frame) {
+  const base = frame?.anchors ?? { head: { x: -1, y: -1 }, neck: { x: -1, y: -1 }, feet: { x: -1, y: -1 }, footL: -1, footR: -1, hold: { x: -1, y: -1 } };
+  const ov = frame?.assetId ? app.liveAnchorOverrides[frame.assetId] : null;
+  if (!ov) return base;
+  return {
+    ...base,
+    head: ov.head ?? base.head,
+    neck: ov.neck ?? base.neck,
+    feet: ov.feet ?? base.feet,
+    hold: ov.hold ?? base.hold,
+  };
+}
+
+function getWearColumnRuns(img) {
+  if (!img) return [];
+  const key = img.src;
+  if (app.wearRunsCache.has(key)) return app.wearRunsCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = img.width;
+  c.height = img.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const { data } = ctx.getImageData(0, 0, img.width, img.height);
+  const runs = [];
+  let start = -1;
+  for (let x = 0; x <= img.width; x++) {
+    let hasPx = false;
+    if (x < img.width) {
+      for (let y = 0; y < img.height; y++) {
+        if (data[(y * img.width + x) * 4 + 3] >= 128) { hasPx = true; break; }
+      }
+    }
+    if (hasPx) {
+      if (start < 0) start = x;
+    } else if (start >= 0) {
+      runs.push([start, x - 1]);
+      start = -1;
+    }
+  }
+  app.wearRunsCache.set(key, runs);
+  return runs;
+}
+
+// 인게임 CrowActing 바운스(착지 스쿼시 -> 도약 스트레치 -> 기본)를 시뮬레이터 픽셀 버퍼에 동일 적용해 악세서리 일체 추적 검증
+const SIM_ACTING_CURVE = [
+  { dy: 0, mode: 0 },  // 기본
+  { dy: 0, mode: 1 },  // 착지 스쿼시
+  { dy: -4, mode: 2 }, // 도약 스트레치
+  { dy: -5, mode: 2 }, // 정점 스트레치
+  { dy: -1, mode: 1 }, // 착지 직전
+  { dy: 0, mode: 0 },  // 복귀
+];
+
+function applySimActingWarp(srcCanvas, bodyFootY, bodyTopY, mode) {
+  if (mode === 0) return srcCanvas;
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const sctx = srcCanvas.getContext('2d');
+  const sdata = sctx.getImageData(0, 0, w, h).data;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const octx = out.getContext('2d');
+  const oimg = octx.createImageData(w, h);
+  const odata = oimg.data;
+
+  const bh = Math.max(1, bodyFootY - bodyTopY + 1);
+  const midX = (w - 1) * 0.5;
+  const sqPx = 3;
+  const stPx = 3;
+  const crownOutY = mode === 1
+    ? bodyFootY - Math.round((bh * bh) / (bh + sqPx))
+    : bodyTopY - stPx;
+  const headDy = crownOutY - bodyTopY;
+  const xScale = mode === 1 ? 0.93 : 1.07;
+
+  for (let y = 0; y < h; y++) {
+    let sy = y;
+    if (y < crownOutY) {
+      sy = y - headDy;
+    } else if (mode === 1 && y <= bodyFootY) {
+      const rel = (bodyFootY - y) / bh;
+      sy = bodyFootY - Math.round(rel * (bh + sqPx));
+    } else if (mode === 2 && y <= bodyFootY) {
+      const rel = (bodyFootY - y) / (bh + stPx);
+      sy = bodyFootY - Math.round(rel * bh);
+    }
+    if (sy < 0 || sy >= h) continue;
+    for (let x = 0; x < w; x++) {
+      const sx = Math.round(midX + (x - midX) * xScale);
+      if (sx < 0 || sx >= w) continue;
+      const si = (sy * w + sx) * 4;
+      if (sdata[si + 3] >= 128) {
+        const di = (y * w + x) * 4;
+        odata[di] = sdata[si];
+        odata[di + 1] = sdata[si + 1];
+        odata[di + 2] = sdata[si + 2];
+        odata[di + 3] = 255;
+      }
+    }
+  }
+  octx.putImageData(oimg, 0, 0);
+  return out;
+}
+
 async function drawCrowWearSim() {
   if (!app.state || app.view !== 'wear-sim') return;
   const lookName = $('#simCrowLook')?.value;
   const look = app.state.simulator.crowLooks.find((l) => l.look === lookName);
   if (!look || !look.frames.length) return;
-  const f = look.frames[app.simFrame % look.frames.length];
+  const fIdx = app.simFrame % look.frames.length;
+  const f = look.frames[fIdx];
+  const anc = resolveFrameAnchors(f);
 
   const bodyImg = await loadAssetImage(f.assetId, 'live');
   const headId = $('#simWearHead').value;
@@ -1253,11 +1431,73 @@ async function drawCrowWearSim() {
   const neckImg = neckId ? await loadAssetImage(neckId, 'live') : null;
   const feetImg = feetId ? await loadAssetImage(feetId, 'live') : null;
 
+  const flipX = Boolean($('#simFlipX')?.checked);
+  const bounceMotion = Boolean($('#simBounceMotion')?.checked);
+  const actSpec = bounceMotion ? SIM_ACTING_CURVE[app.simFrame % SIM_ACTING_CURVE.length] : { dy: 0, mode: 0 };
+
   const isHi = look.width >= 40;
-  const padTop = isHi ? 12 : 8;
+  const padTop = isHi ? 16 : 8;
   const scale = isHi ? 3 : 6;
-  const cw = look.width * scale;
-  const ch = (look.height + padTop) * scale;
+  const natW = look.width;
+  const natH = look.height + padTop;
+  const cw = natW * scale;
+  const ch = natH * scale;
+
+  // 1:1 네이티브 픽셀 버퍼에 본체 + 발(좌우 분리형 자동 매칭)/목/머리 악세서리를 인게임 CrowWear와 동일 규칙으로 합성
+  const nat = document.createElement('canvas');
+  nat.width = natW;
+  nat.height = natH;
+  const nctx = nat.getContext('2d');
+  nctx.imageSmoothingEnabled = false;
+  if (bodyImg) nctx.drawImage(bodyImg, 0, padTop);
+
+  if (feetImg && anc.feet && anc.feet.x >= 0 && anc.feet.y >= 0) {
+    const fy = padTop + anc.feet.y - (feetImg.height - 1);
+    const runs = getWearColumnRuns(feetImg);
+    const footL = Number(anc.footL ?? -1);
+    const footR = Number(anc.footR ?? -1);
+    if (runs.length === 2 && footL >= 0 && footR >= 0) {
+      const [l0, l1] = runs[0];
+      const [r0, r1] = runs[1];
+      const lw = l1 - l0 + 1;
+      const rw = r1 - r0 + 1;
+      const lx = footL - Math.floor(lw / 2);
+      const rx = footR - Math.floor(rw / 2);
+      nctx.drawImage(feetImg, l0, 0, lw, feetImg.height, lx, fy, lw, feetImg.height);
+      nctx.drawImage(feetImg, r0, 0, rw, feetImg.height, rx, fy, rw, feetImg.height);
+    } else {
+      const fx = anc.feet.x - Math.floor(feetImg.width / 2);
+      nctx.drawImage(feetImg, fx, fy);
+    }
+  }
+  if (neckImg && anc.neck && anc.neck.x >= 0 && anc.neck.y >= 0) {
+    const nx = anc.neck.x - Math.floor(neckImg.width / 2);
+    const ny = padTop + anc.neck.y;
+    nctx.drawImage(neckImg, nx, ny);
+  }
+  if (headImg && anc.head && anc.head.x >= 0 && anc.head.y >= 0) {
+    const hx = anc.head.x - Math.floor(headImg.width / 2);
+    const hy = padTop + anc.head.y - (headImg.height - 1);
+    nctx.drawImage(headImg, hx, hy);
+  }
+
+  let composed = nat;
+  if (flipX) {
+    const flipped = document.createElement('canvas');
+    flipped.width = natW;
+    flipped.height = natH;
+    const fctx = flipped.getContext('2d');
+    fctx.imageSmoothingEnabled = false;
+    fctx.translate(natW, 0);
+    fctx.scale(-1, 1);
+    fctx.drawImage(composed, 0, 0);
+    composed = flipped;
+  }
+  if (bounceMotion && actSpec.mode !== 0) {
+    const footY = padTop + (anc.feet?.y >= 0 ? anc.feet.y : look.height - 1);
+    const headY = padTop + (anc.head?.y >= 0 ? anc.head.y : 8);
+    composed = applySimActingWarp(composed, footY, headY, actSpec.mode);
+  }
 
   for (const canvas of [$('#simCrowDark'), $('#simCrowLight')]) {
     canvas.width = cw;
@@ -1266,33 +1506,54 @@ async function drawCrowWearSim() {
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, cw, ch);
 
-    if (bodyImg) ctx.drawImage(bodyImg, 0, padTop * scale, bodyImg.width * scale, bodyImg.height * scale);
-    if (feetImg && f.anchors.feet.x >= 0) {
-      const fx = f.anchors.feet.x - Math.floor(feetImg.width / 2);
-      const fy = padTop + f.anchors.feet.y - (feetImg.height - 1);
-      ctx.drawImage(feetImg, fx * scale, fy * scale, feetImg.width * scale, feetImg.height * scale);
-    }
-    if (neckImg && f.anchors.neck.x >= 0) {
-      const nx = f.anchors.neck.x - Math.floor(neckImg.width / 2);
-      const ny = padTop + f.anchors.neck.y;
-      ctx.drawImage(neckImg, nx * scale, ny * scale, neckImg.width * scale, neckImg.height * scale);
-    }
-    if (headImg && f.anchors.head.x >= 0) {
-      const hx = f.anchors.head.x - Math.floor(headImg.width / 2);
-      const hy = padTop + f.anchors.head.y - (headImg.height - 1);
-      ctx.drawImage(headImg, hx * scale, hy * scale, headImg.width * scale, headImg.height * scale);
-    }
+    ctx.drawImage(composed, 0, actSpec.dy * scale, natW * scale, natH * scale);
+
     if ($('#simShowAnchors').checked) {
       const cols = { head: '#ff00ff', neck: '#00ffff', feet: '#00ff00', hold: '#ffff00' };
-      for (const [k, pt] of Object.entries(f.anchors)) {
-        if (pt.x >= 0 && pt.y >= 0) {
+      const mapX = (x) => (flipX ? (natW - 1 - x) : x);
+      for (const k of ['head', 'neck', 'feet', 'hold']) {
+        const pt = anc[k];
+        if (pt && pt.x >= 0 && pt.y >= 0) {
           ctx.fillStyle = cols[k];
-          ctx.fillRect(pt.x * scale, (padTop + pt.y) * scale, scale, scale);
+          ctx.fillRect(mapX(pt.x) * scale, (padTop + pt.y + actSpec.dy) * scale, scale, scale);
         }
+      }
+      if (Number(anc.footL ?? -1) >= 0 && Number(anc.footR ?? -1) >= 0 && anc.feet?.y >= 0) {
+        ctx.fillStyle = 'rgba(0, 255, 136, 0.7)';
+        const fy = (padTop + anc.feet.y + actSpec.dy) * scale;
+        ctx.fillRect(mapX(anc.footL) * scale, fy, scale, scale);
+        ctx.fillRect(mapX(anc.footR) * scale, fy, scale, scale);
       }
     }
   }
-  $('#simAnchorReadout').textContent = `look=${look.look} frame=${app.simFrame % look.frames.length} (${f.assetId}) | head(${f.anchors.head.x},${f.anchors.head.y}) neck(${f.anchors.neck.x},${f.anchors.neck.y}) feet(${f.anchors.feet.x},${f.anchors.feet.y}) hold(${f.anchors.hold.x},${f.anchors.hold.y})`;
+  const lrTag = Number(anc.footL ?? -1) >= 0 && Number(anc.footR ?? -1) >= 0 ? ` [L:${anc.footL} R:${anc.footR}]` : '';
+  const tagTxt = f.tag ? ` · ${f.tag}` : '';
+  const modeTxt = bounceMotion ? ` · acting(dy=${actSpec.dy},m=${actSpec.mode})` : '';
+  $('#simAnchorReadout').textContent = `look=${look.look} frame=${fIdx + 1}/${look.frames.length} (${f.assetId}${tagTxt}${modeTxt}) | head(${anc.head.x},${anc.head.y}) neck(${anc.neck.x},${anc.neck.y}) feet(${anc.feet.x},${anc.feet.y})${lrTag}`;
+}
+
+function getImageOpaqueMaxY(img) {
+  if (!img) return -1;
+  const key = img.src;
+  if (app.opaqueMaxYCache.has(key)) return app.opaqueMaxYCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = img.width;
+  c.height = img.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const { data } = ctx.getImageData(0, 0, img.width, img.height);
+  let maxY = -1;
+  for (let y = img.height - 1; y >= 0; y--) {
+    for (let x = 0; x < img.width; x++) {
+      if (data[(y * img.width + x) * 4 + 3] >= 128) {
+        maxY = y;
+        break;
+      }
+    }
+    if (maxY >= 0) break;
+  }
+  app.opaqueMaxYCache.set(key, maxY);
+  return maxY;
 }
 
 async function drawBuyerSim() {
@@ -1300,30 +1561,86 @@ async function drawBuyerSim() {
   const pack = app.state.simulator.buyerPacks.find((b) => b.pack === $('#simBuyerPack')?.value);
   if (!pack) return;
   const canvas = $('#simBuyerCanvas');
+  if (!canvas) return;
   const ctx = canvas.getContext('2d');
   ctx.imageSmoothingEnabled = false;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  if ($('#simBuyerShowBack').checked && pack.backAssetId) {
-    const back = await loadAssetImage(pack.backAssetId, 'live');
-    if (back) ctx.drawImage(back, 0, 0, canvas.width, canvas.height);
-  }
-  const bodyPart = pack.parts.find((p) => p.layerRole === 'body');
-  const cx = Math.floor((canvas.width - 192) / 2);
-  const cy = Math.floor((canvas.height - 192) / 2);
+  const scale = 2;
+  const offX = Number(pack.layerOffset?.left ?? 4);
+  const offY = Number(pack.layerOffset?.top ?? 14);
+  const tailTuck = Number(pack.tailTuck ?? 6);
+  const baseBodyId = pack.bodyAssetId || pack.faces?.[0]?.assetId || '';
+  const selectedFaceId = $('#simBuyerFace')?.value || baseBodyId;
+  const portraitId = ($('#simBuyerShowFace')?.checked && selectedFaceId) ? selectedFaceId : baseBodyId;
+  const tailId = $('#simBuyerTail')?.value || '';
+  const ledgerId = $('#simBuyerLedger')?.value || '';
 
-  for (const aid of [bodyPart?.assetId, $('#simBuyerTail').value, $('#simBuyerLedger').value]) {
-    if (!aid) continue;
-    const img = await loadAssetImage(aid, 'live');
-    if (img) ctx.drawImage(img, cx, cy, img.width * 2, img.height * 2);
+  const [backImg, tailImg, portraitImg, ledgerImg] = await Promise.all([
+    ($('#simBuyerShowBack')?.checked && pack.backAssetId) ? loadAssetImage(pack.backAssetId, 'live') : null,
+    tailId ? loadAssetImage(tailId, 'live') : null,
+    portraitId ? loadAssetImage(portraitId, 'live') : null,
+    ledgerId ? loadAssetImage(ledgerId, 'live') : null,
+  ]);
+
+  // 인게임 cat_ledger.gd 와 동일하게 장부 불투명 하단을 계산대 기준선(cy + 192)에 밀착 안착
+  const ledgerMaxY = ledgerImg ? getImageOpaqueMaxY(ledgerImg) : -1;
+  const ledgerBottomPad = ledgerImg && ledgerMaxY >= 0 ? (ledgerImg.height - (ledgerMaxY + 1)) * scale : 0;
+
+  // 인게임 Z-순서 100% 동일: 1) Back -> 2) Tail(-tailTuck, 0) -> 3) Body/Face(+offX, +offY) -> 4) Ledger(전경·계산대 밀착)
+  const cx = Math.floor((canvas.width - 96 * scale) / 2);
+  const cy = Math.floor((canvas.height - 96 * scale) / 2);
+  if (backImg) ctx.drawImage(backImg, 0, 0, canvas.width, canvas.height);
+  if (tailImg) ctx.drawImage(tailImg, cx - tailTuck * scale, cy, tailImg.width * scale, tailImg.height * scale);
+  if (portraitImg) {
+    ctx.drawImage(
+      portraitImg,
+      cx + offX * scale,
+      cy + offY * scale,
+      portraitImg.width * scale,
+      portraitImg.height * scale,
+    );
   }
-  if ($('#simBuyerShowFace').checked && $('#simBuyerFace').value) {
-    const fImg = await loadAssetImage($('#simBuyerFace').value, 'live');
-    if (fImg) {
-      const fx = Math.floor((canvas.width - fImg.width * 2) / 2);
-      const fy = Math.floor((canvas.height - fImg.height * 2) / 2);
-      ctx.drawImage(fImg, fx, fy, fImg.width * 2, fImg.height * 2);
+  if (ledgerImg) ctx.drawImage(ledgerImg, cx, cy + ledgerBottomPad, ledgerImg.width * scale, ledgerImg.height * scale);
+
+  if ($('#simBuyerShowCounter')?.checked) {
+    const counterY = cy + 96 * scale;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(71, 244, 233, 0.8)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(0, counterY + 0.5);
+    ctx.lineTo(canvas.width, counterY + 0.5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Light BG 듀얼 투명 경계 검수 캔버스 (배경 제외, 동일 Z-순서 및 계산대 접지 정렬)
+  const lightCanvas = $('#simBuyerCanvasLight');
+  if (lightCanvas) {
+    const lctx = lightCanvas.getContext('2d');
+    lctx.imageSmoothingEnabled = false;
+    lctx.clearRect(0, 0, lightCanvas.width, lightCanvas.height);
+    const lx = Math.floor((lightCanvas.width - 96 * scale) / 2);
+    const ly = Math.floor((lightCanvas.height - 96 * scale) / 2);
+    if (tailImg) lctx.drawImage(tailImg, lx - tailTuck * scale, ly, tailImg.width * scale, tailImg.height * scale);
+    if (portraitImg) {
+      lctx.drawImage(
+        portraitImg,
+        lx + offX * scale,
+        ly + offY * scale,
+        portraitImg.width * scale,
+        portraitImg.height * scale,
+      );
     }
+    if (ledgerImg) lctx.drawImage(ledgerImg, lx, ly + ledgerBottomPad, ledgerImg.width * scale, ledgerImg.height * scale);
+  }
+
+  const readout = $('#simBuyerReadout');
+  if (readout) {
+    const zTxt = (pack.zOrder ?? ['back', 'tail', 'body', 'ledger']).join(' -> ');
+    readout.textContent = `pack=${pack.pack} | zOrder: ${zTxt} | bodyOffset=(+${offX},+${offY}) tailTuck=-${tailTuck} | portrait=${portraitId || 'none'} tail=${tailId || 'none'} ledger=${ledgerId || 'none'}`;
   }
 }
 
