@@ -9,6 +9,11 @@ import {
   rgbaToDataUrl,
   validateAndExtractAseBrowser,
 } from './browser-codec.js';
+import {
+  StageCompositor,
+  lunarCycleAt,
+  lunarIllumination,
+} from './stage-renderer.js';
 
 const STATUS_META = {
   draft: { label: '임시/AI', cls: 'badge-draft' },
@@ -76,6 +81,55 @@ const app = {
   opaqueMaxYCache: new Map(),
 
   simFrame: 0,
+  stageCompositor: new StageCompositor(),
+  stage: {
+    initialized: false,
+    hour: 22.5,
+    playingTime: false,
+    timeSpeed: 1.6,
+    zoneId: 'alley',
+    weather: 'clear',
+    skyEvent: 'none',
+    cityId: 'seoul',
+    year: new Date().getFullYear(),
+    month: 4,
+    day: 15,
+    facingDeg: 180,
+    lunarCycle: 0.22,
+    showConstellationGuide: false,
+    showAllLabels: false,
+    decorTier: 'full',
+    catPose: 'front',
+    crowAssetId: '',
+    viewW: 180,
+    viewH: 520,
+    scale: 2,
+    zoomMode: 'fit',
+    mouseParallax: true,
+    parallax: { x: 0, y: 0 },
+    targetParallax: { x: 0, y: 0 },
+    hoverPt: null,
+    hoveredChipId: '',
+    pinnedConstellationId: '',
+    showLayoutGuides: false,
+    animTime: 0,
+    rafId: 0,
+    lastRafMs: 0,
+    lastDrawMs: 0,
+    assetsKey: '',
+    imgs: {},
+    lastConstKey: '',
+    lastZoneAssetsKey: '',
+    layers: {
+      skyShader: true,
+      constellations: true,
+      skylines: true,
+      roofBack: true,
+      roofFront: true,
+      foreground: true,
+      stageLight: true,
+    },
+  },
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -339,6 +393,8 @@ function bustCache() {
   app.imgCache.clear();
   app.wearRunsCache.clear();
   app.opaqueMaxYCache.clear();
+  app.stage.assetsKey = '';
+  app.stage.imgs = {};
 }
 
 async function detectAndBoot() {
@@ -420,8 +476,10 @@ function renderAll() {
   renderCatalog();
   if (app.selectedSlotId) renderInspector();
   populateSimulators();
+  populateStageSim();
   populateRemote();
   if (app.view === 'buyer-sim') drawBuyerSim();
+  if (app.view === 'stage-sim') renderStageSimFrame(true);
 }
 
 async function refreshState(forceContract = false) {
@@ -748,6 +806,7 @@ function renderInspector() {
       ${app.staticMode ? '' : '<button class="btn btn-accent" id="btnOpenAse">✏️ Aseprite로 열기</button>'}
       <button class="btn ${app.staticMode ? 'btn-accent' : 'btn-ghost'}" id="btnDownloadAse">⬇️ .aseprite 템플릿 받기</button>
       ${app.staticMode ? '' : '<button class="btn btn-ghost" id="btnRevealAse">📂 폴더 열기</button><button class="btn btn-ghost" id="btnCompileDisk">🔄 재검수/컴파일</button>'}
+      ${(slot.category === 'stage' && app.state.simulator?.stage) ? '<button class="btn btn-accent" id="btnPreviewInStage">🌃 배경 조립에서 보기</button>' : ''}
       ${(!app.staticMode && slot.remoteAction) ? `<button class="btn btn-warn" id="btnRemoteSlot">🎮 게임에서 보기</button>` : ''}
       ${slot.hasOriginal ? `<button class="btn btn-danger" id="btnRevertSlot">↩️ 원본 복원</button>` : ''}
     </div>
@@ -967,6 +1026,15 @@ function bindInspectorEvents(slot) {
       });
       toast(res.ok ? '실행 중인 게임에 해당 장면을 띄웠습니다!' : (res.error || '게임 응답 없음'), res.ok ? 'success' : 'error');
     } catch (e) { toast(e.message, 'error'); }
+  });
+
+  $('#btnPreviewInStage')?.addEventListener('click', () => {
+    const m = slot.id.match(/^roof_(.+)_(back|front)$/);
+    if (m && app.state?.simulator?.stage?.zones?.some((z) => z.id === m[1])) {
+      app.stage.zoneId = m[1];
+      if ($('#stageZone')) $('#stageZone').value = m[1];
+    }
+    switchView('stage-sim');
   });
 
   $('#btnRevertSlot')?.addEventListener('click', async () => {
@@ -1644,6 +1712,448 @@ async function drawBuyerSim() {
   }
 }
 
+// =========================================================================
+// STAGE, SKY & CONSTELLATION COMPOSER
+// =========================================================================
+function formatStageHour(hour) {
+  const h = ((Number(hour) % 24) + 24) % 24;
+  const hh = Math.floor(h);
+  const mm = Math.floor((h - hh) * 60);
+  const pad = (n) => String(n).padStart(2, '0');
+  let period = '심야';
+  if (h >= 5 && h < 7.5) period = '새벽';
+  else if (h >= 7.5 && h < 11) period = '아침';
+  else if (h >= 11 && h < 16.5) period = '낮';
+  else if (h >= 16.5 && h < 19.5) period = '노을';
+  else if (h >= 19.5 && h < 23) period = '밤';
+  return `${pad(hh)}:${pad(mm)} · ${period}`;
+}
+
+function formatFacingDeg(deg) {
+  const d = ((Math.round(deg) % 360) + 360) % 360;
+  const dirs = ['북', '북동', '동', '남동', '남', '남서', '서', '북서'];
+  const idx = Math.round(d / 45) % 8;
+  return `${dirs[idx]} ${d}°`;
+}
+
+function formatMoonPhase(cycle) {
+  const c = ((cycle % 1) + 1) % 1;
+  const pct = Math.round(lunarIllumination(c) * 100);
+  let label = '초승달';
+  if (c < 0.06 || c >= 0.94) label = '신월';
+  else if (c < 0.2) label = '초승달';
+  else if (c < 0.3) label = '상현달';
+  else if (c < 0.44) label = '차는 달';
+  else if (c < 0.56) label = '보름달';
+  else if (c < 0.7) label = '기는 달';
+  else if (c < 0.8) label = '하현달';
+  else label = '그믐달';
+  return `${label} ${pct}%`;
+}
+
+function syncStageLabels() {
+  const st = app.stage;
+  if ($('#stageHourLabel')) $('#stageHourLabel').textContent = formatStageHour(st.hour);
+  if ($('#stageHourSlider')) $('#stageHourSlider').value = String(Math.round(st.hour * 10) / 10);
+  if ($('#stageFacingLabel')) $('#stageFacingLabel').textContent = formatFacingDeg(st.facingDeg);
+  if ($('#stageFacingSlider')) $('#stageFacingSlider').value = String(Math.round(st.facingDeg));
+  if ($('#stageMoonLabel')) $('#stageMoonLabel').textContent = formatMoonPhase(st.lunarCycle);
+  if ($('#stageMoonSlider')) $('#stageMoonSlider').value = st.lunarCycle.toFixed(2);
+  if ($('#stageParallaxLabel')) $('#stageParallaxLabel').textContent = `${Math.round(st.parallax.x)}px`;
+  $$('#stageFacingPresets [data-facing]').forEach((b) =>
+    b.classList.toggle('active', Math.abs(Number(b.dataset.facing) - st.facingDeg) < 1),
+  );
+  $$('#stageTimePresets [data-hour]').forEach((b) =>
+    b.classList.toggle('active', Math.abs(Number(b.dataset.hour) - st.hour) < 0.25),
+  );
+}
+
+function populateStageSim() {
+  const stageCfg = app.state?.simulator?.stage;
+  const st = app.stage;
+  if (!stageCfg || st.initialized) return;
+  st.initialized = true;
+
+  st.zoneId = stageCfg.zones[0]?.id || 'alley';
+  st.cityId = stageCfg.cities[0]?.id || 'seoul';
+  st.crowAssetId = stageCfg.assets.defaultCrowAssetId || '';
+  st.lunarCycle = lunarCycleAt(Date.now() / 1000);
+
+  $('#stageZone').innerHTML = stageCfg.zones
+    .map((z) => `<option value="${z.id}">${z.name} (${z.id})</option>`)
+    .join('');
+  $('#stageCity').innerHTML = stageCfg.cities
+    .map((c) => `<option value="${c.id}">${c.name} (${c.lat.toFixed(1)}°, ${c.lon.toFixed(1)}°)</option>`)
+    .join('');
+  const crowLooks = app.state.simulator.crowLooks ?? [];
+  $('#stageCrowForm').innerHTML = `<option value="">(까마귀 숨김)</option>` + crowLooks
+    .map((l) => `<option value="${l.frames?.[0]?.assetId || ''}" ${l.frames?.[0]?.assetId === st.crowAssetId ? 'selected' : ''}>${l.label || l.look}</option>`)
+    .join('');
+
+  $('#stageMonth').value = String(st.month);
+  syncStageLabels();
+
+  $('#stageHourSlider').addEventListener('input', (e) => {
+    st.hour = Number(e.target.value);
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+  $('#stageTimePresets').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-hour]');
+    if (!btn) return;
+    st.hour = Number(btn.dataset.hour);
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+  $('#btnStagePlayTime').addEventListener('click', () => {
+    st.playingTime = !st.playingTime;
+    $('#btnStagePlayTime').textContent = st.playingTime ? '⏸ 시간 흐름 정지' : '▶ 시간 흐름 재생';
+    $('#btnStagePlayTime').classList.toggle('btn-warn', st.playingTime);
+    $('#btnStagePlayTime').classList.toggle('btn-accent', !st.playingTime);
+  });
+  $('#stageTimeSpeed').addEventListener('change', (e) => { st.timeSpeed = Number(e.target.value) || 1.6; });
+  $('#btnStageNowTime').addEventListener('click', () => {
+    const now = new Date();
+    st.hour = now.getHours() + now.getMinutes() / 60;
+    st.month = now.getMonth() + 1;
+    st.day = now.getDate();
+    $('#stageMonth').value = String(st.month);
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+
+  $('#stageCity').addEventListener('change', (e) => { st.cityId = e.target.value; st.pinnedConstellationId = ''; renderStageSimFrame(true); });
+  $('#stageMonth').addEventListener('change', (e) => { st.month = Number(e.target.value); st.pinnedConstellationId = ''; renderStageSimFrame(true); });
+  $('#stageFacingSlider').addEventListener('input', (e) => {
+    st.facingDeg = Number(e.target.value);
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+  $('#stageFacingPresets').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-facing]');
+    if (!btn) return;
+    st.facingDeg = Number(btn.dataset.facing);
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+  $('#stageMoonSlider').addEventListener('input', (e) => {
+    st.lunarCycle = Number(e.target.value);
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+  $('#btnStageRealMoon').addEventListener('click', () => {
+    st.lunarCycle = lunarCycleAt(Date.now() / 1000);
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+  $('#stageConstGuide').addEventListener('change', (e) => { st.showConstellationGuide = e.target.checked; renderStageSimFrame(true); });
+  $('#stageAllLabels').addEventListener('change', (e) => { st.showAllLabels = e.target.checked; renderStageSimFrame(true); });
+
+  $('#stageZone').addEventListener('change', (e) => { st.zoneId = e.target.value; renderStageSimFrame(true); });
+  $('#stageWeather').addEventListener('change', (e) => { st.weather = e.target.value; renderStageSimFrame(true); });
+  $('#stageSkyEvent').addEventListener('change', (e) => { st.skyEvent = e.target.value; renderStageSimFrame(true); });
+  $('#stageDecorTier').addEventListener('change', (e) => { st.decorTier = e.target.value; renderStageSimFrame(true); });
+  $('#stageCrowForm').addEventListener('change', (e) => { st.crowAssetId = e.target.value; renderStageSimFrame(true); });
+  $('#stageCatPose').addEventListener('change', (e) => { st.catPose = e.target.value; renderStageSimFrame(true); });
+  $('#stageViewportSize').addEventListener('change', (e) => {
+    const [w, h] = String(e.target.value).split('x').map(Number);
+    st.viewW = w || 180;
+    st.viewH = h || 520;
+    renderStageSimFrame(true);
+  });
+
+  $('#stageZoomGroup')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-stage-zoom]');
+    if (!btn) return;
+    st.zoomMode = btn.dataset.stageZoom;
+    st.scale = st.zoomMode === '1' ? 1 : 2;
+    $$('#stageZoomGroup [data-stage-zoom]').forEach((b) => b.classList.toggle('active', b === btn));
+    $('#simStageCanvas')?.classList.toggle('fit', st.zoomMode === 'fit');
+    renderStageSimFrame(true);
+  });
+
+  $('#stageMouseParallax').addEventListener('change', (e) => {
+    st.mouseParallax = e.target.checked;
+    if (!st.mouseParallax) {
+      st.targetParallax.x = Number($('#stageParallaxSlider').value);
+      st.targetParallax.y = 0;
+    }
+  });
+  $('#stageParallaxSlider').addEventListener('input', (e) => {
+    st.mouseParallax = false;
+    $('#stageMouseParallax').checked = false;
+    const v = Number(e.target.value);
+    st.parallax.x = v;
+    st.targetParallax.x = v;
+    st.parallax.y = 0;
+    st.targetParallax.y = 0;
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+
+  const bindLayer = (sel, key) => {
+    $(sel)?.addEventListener('change', (e) => { st.layers[key] = e.target.checked; renderStageSimFrame(true); });
+  };
+  bindLayer('#stageLayerSkyShader', 'skyShader');
+  bindLayer('#stageLayerConstellations', 'constellations');
+  bindLayer('#stageLayerSkylines', 'skylines');
+  bindLayer('#stageLayerRoofBack', 'roofBack');
+  bindLayer('#stageLayerRoofFront', 'roofFront');
+  bindLayer('#stageLayerForeground', 'foreground');
+  bindLayer('#stageLayerLight', 'stageLight');
+  $('#stageLayoutGuides').addEventListener('change', (e) => { st.showLayoutGuides = e.target.checked; renderStageSimFrame(true); });
+
+  const canvas = $('#simStageCanvas');
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    st.hoverPt = { x: nx * st.viewW, y: ny * st.viewH };
+    if (st.mouseParallax) {
+      const maxPx = stageCfg.sky.parallaxPx ?? 8;
+      st.targetParallax.x = -(nx * 2 - 1) * maxPx * 1.2;
+      st.targetParallax.y = -(ny * 2 - 1) * maxPx * 0.45;
+    }
+  });
+  canvas.addEventListener('mouseleave', () => {
+    st.hoverPt = null;
+    if (st.mouseParallax) {
+      st.targetParallax.x = 0;
+      st.targetParallax.y = 0;
+    }
+  });
+  canvas.addEventListener('click', () => {
+    if (!st.hoverPt) return;
+    const list = app.stageCompositor.getLastConstellations();
+    const shiftX = Math.round(st.parallax.x * 0.14);
+    const shiftY = Math.round(st.parallax.y * 0.14);
+    let best = '';
+    let bestD = 24;
+    for (const c of list) {
+      for (const p of c.points) {
+        const d = Math.hypot(st.hoverPt.x - (p.x + shiftX), st.hoverPt.y - (p.y + shiftY));
+        if (d < bestD) { bestD = d; best = c.id; }
+      }
+    }
+    st.pinnedConstellationId = best && st.pinnedConstellationId !== best ? best : '';
+    renderStageSimFrame(true);
+  });
+
+  $('#stageConstellationChips').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-const-id]');
+    if (!btn) return;
+    const cid = btn.dataset.constId;
+    st.pinnedConstellationId = st.pinnedConstellationId === cid ? '' : cid;
+    renderStageSimFrame(true);
+  });
+  $('#stageConstellationChips').addEventListener('mouseover', (e) => {
+    const btn = e.target.closest('[data-const-id]');
+    st.hoveredChipId = btn ? btn.dataset.constId : '';
+  });
+  $('#stageConstellationChips').addEventListener('mouseleave', () => {
+    st.hoveredChipId = '';
+  });
+
+  $('#stageUsedAssets').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-jump-slot]');
+    if (!btn) return;
+    const sid = btn.dataset.jumpSlot;
+    const slot = app.state?.slots.find((s) => s.id === sid || s.assetIds.includes(sid));
+    if (!slot) return;
+    app.selectedSlotId = slot.id;
+    app.category = slot.category;
+    app.statusFilter = 'all';
+    app.frameIdx = 0;
+    app._zoomTouched = false;
+    switchView('catalog');
+    renderSidebar();
+    renderCatalog();
+    renderInspector();
+  });
+}
+
+async function ensureStageImages(stageCfg) {
+  const st = app.stage;
+  const zone = stageCfg.zones.find((z) => z.id === st.zoneId) ?? stageCfg.zones[0];
+  const defaultBuyer = app.state.simulator.buyerPacks.find((b) => b.pack === (stageCfg.assets.defaultBuyerPack || 'cat')) ?? app.state.simulator.buyerPacks[0];
+  const catSideId = defaultBuyer?.sides?.find((f) => f.tag === st.catPose)?.assetId || defaultBuyer?.sides?.[0]?.assetId || '';
+  const helperId = stageCfg.assets.helperCoats?.[0] || stageCfg.assets.helper || '';
+
+  const spec = {
+    roofBack: zone?.roofBackAssetId || '',
+    roofFront: zone?.roofFrontAssetId || '',
+    ground: stageCfg.assets.ground || '',
+    polePiece: stageCfg.assets.polePiece || '',
+    poleTop: stageCfg.assets.poleTop || '',
+    poleBase: stageCfg.assets.poleBase || '',
+    nest: stageCfg.assets.nest || '',
+    crow: st.crowAssetId || '',
+    catSide: catSideId,
+    helper: helperId,
+  };
+  const key = `${app.cacheBust}|${Object.values(spec).join(',')}`;
+  if (st.assetsKey === key) return spec;
+  st.assetsKey = key;
+
+  const entries = await Promise.all(
+    Object.entries(spec).map(async ([k, aid]) => [k, aid ? await loadAssetImage(aid, 'live') : null]),
+  );
+  if (st.assetsKey !== key) return spec;
+  const imgs = {};
+  for (const [k, img] of entries) imgs[k] = img;
+  st.imgs = imgs;
+  return spec;
+}
+
+async function renderStageSimFrame(forceImmediate = false) {
+  if (!app.state?.simulator?.stage || app.view !== 'stage-sim') return;
+  const stageCfg = app.state.simulator.stage;
+  const st = app.stage;
+  const canvas = $('#simStageCanvas');
+  if (!canvas) return;
+
+  const spec = await ensureStageImages(stageCfg);
+  const res = app.stageCompositor.render(canvas, stageCfg, {
+    hour: st.hour,
+    zoneId: st.zoneId,
+    weather: st.weather,
+    skyEvent: st.skyEvent,
+    cityId: st.cityId,
+    year: st.year,
+    month: st.month,
+    day: st.day,
+    facingDeg: st.facingDeg,
+    lunarCycle: st.lunarCycle,
+    showConstellationGuide: st.showConstellationGuide,
+    showAllLabels: st.showAllLabels,
+    decorTier: st.decorTier,
+    viewW: st.viewW,
+    viewH: st.viewH,
+    scale: st.scale,
+    parallax: st.parallax,
+    hoverPt: st.hoverPt,
+    hoveredChipId: st.hoveredChipId,
+    pinnedConstellationId: st.pinnedConstellationId,
+    showLayoutGuides: st.showLayoutGuides,
+    animTime: st.animTime,
+    layers: st.layers,
+  }, st.imgs);
+
+  if (!res) return;
+
+  if ($('#stagePreviewBadge')) {
+    $('#stagePreviewBadge').textContent = `${res.zone.name} · ${st.viewW}×${st.viewH} (${st.scale}x) · ${formatStageHour(st.hour)}`;
+  }
+
+  const constKey = `${st.pinnedConstellationId}|${res.constellations.map((c) => c.id).join(',')}`;
+  if (forceImmediate || st.lastConstKey !== constKey) {
+    st.lastConstKey = constKey;
+    const chipsBox = $('#stageConstellationChips');
+    if (chipsBox) {
+      if (!res.constellations.length) {
+        chipsBox.innerHTML = `<span class="muted" style="font-size:11px">현재 방위·시각에 지평선 위로 뜬 카탈로그 별자리가 없습니다(방위각이나 계절 월을 돌려 보세요).</span>`;
+      } else {
+        chipsBox.innerHTML = res.constellations
+          .map((c) => {
+            const cls = `${c.id === 'corvus' ? 'corvus ' : ''}${st.pinnedConstellationId === c.id ? 'active' : ''}`;
+            const starIcon = c.id === 'corvus' ? '★ ' : '✦ ';
+            return `<button type="button" class="chip ${cls}" data-const-id="${c.id}">${starIcon}${c.name} (${Math.round(c.meanAlt)}°)</button>`;
+          })
+          .join('');
+      }
+    }
+  }
+
+  const zoneAssetsKey = `${res.zone.id}|${spec.roofBack}|${spec.roofFront}|${spec.crow}|${spec.catSide}`;
+  if (forceImmediate || st.lastZoneAssetsKey !== zoneAssetsKey) {
+    st.lastZoneAssetsKey = zoneAssetsKey;
+    const usedBox = $('#stageUsedAssets');
+    if (usedBox) {
+      const pairs = [
+        ['지붕 Back', spec.roofBack],
+        ['지붕 Front', spec.roofFront],
+        ['땅', spec.ground],
+        ['전봇대 기둥', spec.polePiece],
+        ['전봇대 꼭대기', spec.poleTop],
+        ['둥지', spec.nest],
+        ['까마귀', spec.crow],
+        ['상인 미니', spec.catSide],
+        ['조수', spec.helper],
+      ].filter(([, aid]) => Boolean(aid));
+      usedBox.innerHTML = pairs
+        .map(([label, aid]) => `<button type="button" class="chip asset-jump" data-jump-slot="${aid}" title="클릭해 카탈로그에서 교체·검수">${label}: ${aid}</button>`)
+        .join('');
+    }
+  }
+
+  const readout = $('#stageSimReadout');
+  if (readout) {
+    const city = stageCfg.cities.find((c) => c.id === st.cityId);
+    const starsPct = Math.round(res.starsRate * 100);
+    const moonTxt = res.moonVis ? `${formatMoonPhase(st.lunarCycle)}` : '달 숨김(주간/우천)';
+    readout.textContent =
+      `zone=${res.zone.id} | ${st.month}월 ${formatStageHour(st.hour)} | ${city?.name || st.cityId} ${formatFacingDeg(st.facingDeg)} | ` +
+      `별 가시도 ${starsPct}% · ${moonTxt} · 별자리 ${res.constellations.length}개 · 시차 (${st.parallax.x.toFixed(1)}, ${st.parallax.y.toFixed(1)})`;
+  }
+}
+
+function startStageLoop() {
+  const st = app.stage;
+  if (st.rafId) return;
+  st.lastRafMs = performance.now();
+  st.lastDrawMs = 0;
+  const tick = (now) => {
+    if (app.view !== 'stage-sim') {
+      st.rafId = 0;
+      return;
+    }
+    const dt = Math.min(0.1, Math.max(0, (now - st.lastRafMs) / 1000));
+    st.lastRafMs = now;
+    st.animTime += dt;
+    if (st.playingTime) {
+      st.hour = (st.hour + dt * st.timeSpeed) % 24;
+      syncStageLabels();
+    }
+    if (st.mouseParallax) {
+      const k = Math.min(1, dt * 6.5);
+      st.parallax.x += (st.targetParallax.x - st.parallax.x) * k;
+      st.parallax.y += (st.targetParallax.y - st.parallax.y) * k;
+      if ($('#stageParallaxLabel')) $('#stageParallaxLabel').textContent = `${Math.round(st.parallax.x)}px`;
+    }
+    const minStepMs = (app.stageCompositor.isConstellationAnimating() || st.hoverPt || st.hoveredChipId) ? 16 : 50;
+    if (now - st.lastDrawMs >= minStepMs) { // 별자리 호버/드로잉 중에는 60Hz, 평상시는 20Hz 저전력 주기
+      st.lastDrawMs = now;
+      renderStageSimFrame(false);
+    }
+    st.rafId = requestAnimationFrame(tick);
+  };
+  st.rafId = requestAnimationFrame(tick);
+}
+
+function stopStageLoop() {
+  if (app.stage.rafId) {
+    cancelAnimationFrame(app.stage.rafId);
+    app.stage.rafId = 0;
+  }
+}
+
+function switchView(viewName) {
+  app.view = viewName;
+  $$('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
+  $('#catalogSidebarControls').classList.toggle('hidden', viewName !== 'catalog');
+  if (viewName === 'stage-sim') {
+    populateStageSim();
+    renderStageSimFrame(true);
+    startStageLoop();
+  } else {
+    stopStageLoop();
+  }
+  if (viewName === 'wear-sim') drawCrowWearSim();
+  if (viewName === 'buyer-sim') drawBuyerSim();
+}
+
 let remoteInitialized = false;
 function populateRemote() {
   if (!app.state || remoteInitialized) return;
@@ -1840,14 +2350,7 @@ function initEvents() {
   );
 
   $$('.nav-tab').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      app.view = btn.dataset.view;
-      $$('.nav-tab').forEach((b) => b.classList.toggle('active', b === btn));
-      $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${app.view}`));
-      $('#catalogSidebarControls').classList.toggle('hidden', app.view !== 'catalog');
-      if (app.view === 'wear-sim') drawCrowWearSim();
-      if (app.view === 'buyer-sim') drawBuyerSim();
-    }),
+    btn.addEventListener('click', () => switchView(btn.dataset.view)),
   );
 
   $('#searchInput').addEventListener('input', (e) => { app.search = e.target.value; renderCatalog(); });

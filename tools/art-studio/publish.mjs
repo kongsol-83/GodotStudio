@@ -55,7 +55,7 @@ export function publishStaticSite(project, outDir, options = {}) {
   mkdirSync(dataDir, { recursive: true });
 
   // 1. Copy static UI files + .nojekyll
-  for (const name of ['index.html', 'studio.css', 'studio.js', 'browser-codec.js']) {
+  for (const name of ['index.html', 'studio.css', 'studio.js', 'browser-codec.js', 'stage-renderer.js']) {
     copyFileSync(path.join(UI_DIR, name), path.join(absOut, name));
   }
   writeFileSync(path.join(absOut, '.nojekyll'), '');

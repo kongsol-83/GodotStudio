@@ -186,6 +186,9 @@ export function createArtStudioServer(project, options = {}) {
       if (method === 'GET' && pathname === '/browser-codec.js') {
         return sendBytes(res, 200, 'application/javascript; charset=utf-8', readFileSync(path.join(UI_DIR, 'browser-codec.js')));
       }
+      if (method === 'GET' && pathname === '/stage-renderer.js') {
+        return sendBytes(res, 200, 'application/javascript; charset=utf-8', readFileSync(path.join(UI_DIR, 'stage-renderer.js')));
+      }
 
       // Auth endpoints (always accessible)
       if (method === 'GET' && pathname === '/api/auth/status') {

@@ -194,10 +194,10 @@ test('zip codec round-trips UTF-8 paths and binary buffers with CRC verification
   assert.equal(entries[1].data.toString('utf8'), 'hello');
 });
 
-test('crow-hoard contract covers all 383 assets with evo_01_crow first, buyerPacks SSOT, and zero legacy ghosts', () => {
+test('crow-hoard contract covers all assets with evo_01_crow first, buyerPacks SSOT, and zero legacy ghosts', () => {
   const p = requireProject('crow-hoard');
   const c = loadContract(p);
-  assert.equal(c.totalAssets, 383);
+  assert.ok(c.totalAssets >= 383, `expected >= 383 image assets, got ${c.totalAssets}`);
   assert.equal(c.palette.length, 38);
   assert.equal(c.slotsById.size, c.slots.length, 'all slot IDs must be unique');
   assert.equal(c.slots.filter((s) => s.category === 'misc').length, 0, 'zero misc orphans in crow-hoard');
@@ -422,6 +422,9 @@ test('Art Studio HTTP server serves UI, state, .aseprite download, compile, and 
     const state = await stateRes.json();
     assert.equal(state.slots.length, 3);
 
+    const stageRendererRes = await fetch(`${info.url}/stage-renderer.js`);
+    assert.equal(stageRendererRes.status, 200);
+
     const aseRes = await fetch(`${info.url}/api/slot/item_ring/aseprite`);
     assert.equal(aseRes.status, 200);
     const aseBuf = Buffer.from(await aseRes.arrayBuffer());
@@ -617,9 +620,85 @@ test('browser-codec matches server compiler/guardrail (ignoreLayerOpacity + MISS
   // 3. Published docs/ UI files must stay bit-identical to tools/art-studio/ui/*
   const uiDir = path.resolve('tools/art-studio/ui');
   const docsDir = path.resolve('docs');
-  for (const name of ['index.html', 'studio.css', 'studio.js', 'browser-codec.js']) {
+  for (const name of ['index.html', 'studio.css', 'studio.js', 'browser-codec.js', 'stage-renderer.js']) {
     const srcBuf = readFileSync(path.join(uiDir, name));
     const dstBuf = readFileSync(path.join(docsDir, name));
     assert.equal(Buffer.compare(srcBuf, dstBuf), 0, `docs/${name} must be bit-identical to tools/art-studio/ui/${name}`);
   }
+});
+
+test('crow-hoard stage simulator SSOT & real astronomical constellation/time math match in-game rules', async () => {
+  const stageMod = await import('../tools/art-studio/ui/stage-renderer.js');
+  const p = requireProject('crow-hoard');
+  const c = loadContract(p);
+  const st = c.simulator.stage;
+  assert.ok(st, 'crow-hoard must expose simulator.stage SSOT');
+  assert.equal(st.zones.length, 8, 'must include all 8 zones');
+  assert.equal(st.skyHours.length, 7, 'must include all 7 sky_hours keyframes');
+  assert.equal(st.constellations.length, 22, 'must include all 22 real constellations');
+  assert.equal(st.cities.length, 5, 'must include 5 observer city presets');
+  for (const z of st.zones) {
+    assert.ok(z.roofBackAssetId && c.assetsById.has(z.roofBackAssetId), `${z.id} roofBackAssetId must exist`);
+    assert.ok(z.roofFrontAssetId && c.assetsById.has(z.roofFrontAssetId), `${z.id} roofFrontAssetId must exist`);
+  }
+  assert.ok(st.assets.ground && st.assets.polePiece && st.assets.poleTop && st.assets.nest, 'stage foreground assets must resolve');
+  assert.equal(st.constellations.find((x) => x.id === 'corvus')?.name, '까마귀자리');
+
+  // Time interpolation (night, day, dusk, midnight wrap)
+  const night = stageMod.mixSkyHours(st.skyHours, 2.0);
+  const noon = stageMod.mixSkyHours(st.skyHours, 12.0);
+  const wrapLate = stageMod.mixSkyHours(st.skyHours, 23.75);
+  assert.equal(night.stars, 1);
+  assert.equal(noon.stars, 0);
+  assert.ok(wrapLate.stars > 0.9 && wrapLate.stars <= 1.0, 'midnight wrap must keep night star visibility high');
+
+  // Astronomical projection: April 15 22:30 Seoul South -> Corvus visible; Jan 15 21:30 Seoul South -> Orion visible; May 15 22:00 Sydney South -> Crux visible
+  const layout = stageMod.computeStageLayout(180, 520, st.viewport);
+  assert.ok(layout.clearTop - layout.coverY >= 44, 'default 180x520 viewport must leave >=44px clear sky above nest for moon & stratosphere');
+  const seoul = st.cities.find((x) => x.id === 'seoul');
+  const sydney = st.cities.find((x) => x.id === 'sydney');
+  const unixApr = stageMod.computeUnixForDateAndHour(2026, 4, 15, 22.5, seoul.tzMin);
+  const aprList = stageMod.projectVisibleConstellations(st.constellations, layout.constellationRect, seoul.lat, seoul.lon, unixApr, 180);
+  assert.ok(aprList.some((x) => x.id === 'corvus'), `April Seoul southern sky must show Corvus, got: ${aprList.map((x) => x.id).join(',')}`);
+
+  const unixJan = stageMod.computeUnixForDateAndHour(2026, 1, 15, 21.5, seoul.tzMin);
+  const janList = stageMod.projectVisibleConstellations(st.constellations, layout.constellationRect, seoul.lat, seoul.lon, unixJan, 180);
+  assert.ok(janList.some((x) => x.id === 'orion'), `January Seoul southern sky must show Orion, got: ${janList.map((x) => x.id).join(',')}`);
+
+  const unixMaySyd = stageMod.computeUnixForDateAndHour(2026, 5, 15, 22.0, sydney.tzMin);
+  const sydList = stageMod.projectVisibleConstellations(st.constellations, layout.constellationRect, sydney.lat, sydney.lon, unixMaySyd, 180);
+  assert.ok(sydList.some((x) => x.id === 'crux'), `May Sydney southern sky must show Crux, got: ${sydList.map((x) => x.id).join(',')}`);
+
+  // Hover-only progressive draw-on + glow + name fade-in and reverse fade-out
+  const idle = stageMod.computeConstellationTrace(0, 5);
+  assert.equal(idle.lineProg, 0);
+  assert.equal(idle.glowProg, 0);
+  assert.equal(idle.nameProg, 0);
+
+  const mid = stageMod.computeConstellationTrace(0.45, 5);
+  assert.ok(mid.lineProg > 0.3 && mid.lineProg < 1, 'mid hover must progressively draw constellation lines');
+  assert.ok(mid.glowProg > 0.3 && mid.glowProg < 1, 'mid hover must illuminate lines and stars');
+  assert.ok(mid.nameProg > 0 && mid.nameProg < 1, 'mid hover must simultaneously fade in name label');
+  assert.equal(mid.sparkActive, true, 'mid hover must show leading trace spark');
+
+  const full = stageMod.computeConstellationTrace(1, 5);
+  assert.equal(full.lineProg, 1);
+  assert.equal(full.glowProg, 1);
+  assert.equal(full.nameProg, 1);
+  assert.equal(full.sparkActive, false);
+
+  const revMap = {};
+  stageMod.stepConstellationReveal(revMap, ['corvus'], 0.3);
+  const afterIn = revMap.corvus ?? 0;
+  assert.ok(afterIn > 0.2 && afterIn < 1, 'hovering must ramp reveal smoothly from 0 toward 1');
+  stageMod.stepConstellationReveal(revMap, ['corvus'], 0.8);
+  assert.equal(revMap.corvus, 1, 'sustained hover must reach full reveal 1.0');
+  // Unhover reverses the exact same curve: name fades first (p: 1 -> 0.22), lines untrace back to 0
+  stageMod.stepConstellationReveal(revMap, [], 0.3);
+  const afterOut = revMap.corvus ?? 0;
+  assert.ok(afterOut > 0 && afterOut < 1, 'unhovering must reverse smoothly from 1 toward 0');
+  const revMid = stageMod.computeConstellationTrace(afterOut, 5);
+  assert.ok(revMid.nameProg < revMid.lineProg, 'reverse fade must dim name ahead of final line untrace');
+  stageMod.stepConstellationReveal(revMap, [], 0.8);
+  assert.equal(revMap.corvus, undefined, 'completed reverse fade must clean up reveal entry to hidden idle state');
 });

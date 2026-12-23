@@ -572,6 +572,7 @@ export function loadContract(project) {
   for (const pack of packNames) {
     const partsSlot = slots.find((s) => s.pack === pack && s.format === 'layered_pack_layers');
     const facesSlot = slots.find((s) => s.pack === pack && (s.packRole === 'portrait' || s.packRole === 'face'));
+    const sideSlot = slots.find((s) => s.pack === pack && s.packRole === 'side');
     const backSlot = slots.find((s) => s.pack === pack && s.format === 'single');
     const bodyAssetId =
       partsSlot?.bodyAssetId ||
@@ -588,8 +589,210 @@ export function loadContract(project) {
       zOrder: ['back', 'tail', 'body', 'ledger'],
       parts: partsSlot?.parts ?? [],
       faces: facesSlot?.frames ?? [],
+      sides: sideSlot?.frames ?? [],
     });
   }
+
+  // Build stage & sky simulator SSOT (zones, sky_hours, constellations, glows, viewport, foreground assets)
+  const readKvMap = (fileName) => {
+    const m = new Map();
+    for (const r of readCsvObjects(path.join(project.data, fileName))) {
+      if (r.key) m.set(r.key, r.value);
+    }
+    return m;
+  };
+  const kvNum = (map, key, fallback) => {
+    const raw = map.get(key);
+    const n = raw !== undefined && raw !== '' ? Number(raw) : NaN;
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const kvStr = (map, key, fallback = '') => {
+    const raw = map.get(key);
+    return raw !== undefined && raw !== '' ? raw : fallback;
+  };
+
+  const skyKv = readKvMap('sky.csv');
+  const stageKv = readKvMap('stage.csv');
+  const windowKv = readKvMap('window.csv');
+  const artKv = readKvMap('art.csv');
+
+  const skyHours = readCsvObjects(path.join(project.data, 'sky_hours.csv'))
+    .map((r) => ({
+      id: r.id,
+      hour: Number(r.hour ?? 0),
+      top: r.top || '#0d0c27',
+      bottom: r.bottom || '#1c1b37',
+      stars: Number(r.stars ?? 0),
+    }))
+    .filter((r) => Number.isFinite(r.hour))
+    .sort((a, b) => a.hour - b.hour);
+
+  const glowsByZone = new Map();
+  for (const r of readCsvObjects(path.join(project.data, 'glows.csv'))) {
+    if (!r.zone) continue;
+    if (!glowsByZone.has(r.zone)) glowsByZone.set(r.zone, []);
+    glowsByZone.get(r.zone).push({
+      id: r.id,
+      x: Number(r.x ?? 0),
+      y: Number(r.y ?? 0),
+      radius: Number(r.radius ?? 18),
+      color: r.color || '#47f4e9',
+    });
+  }
+
+  const ZONE_HAZE_DEFAULTS = {
+    alley: '#634471',
+    bazaar: '#771e5a',
+    harbor: '#0c8a82',
+    neon_row: '#8b2a6e',
+    clocktower: '#795640',
+    skyline: '#2a5a7a',
+    subway: '#274068',
+    greenhouse: '#1d6b56',
+  };
+  const ZONE_NEON_DEFAULTS = {
+    alley: ['#f55ba6', '#47f4e9'],
+    bazaar: ['#f55ba6', '#fdd636'],
+    harbor: ['#fdd636', '#47f4e9'],
+    neon_row: ['#f55ba6', '#47f4e9'],
+    clocktower: ['#fdd636', '#47f4e9'],
+    skyline: ['#47f4e9', '#f55ba6'],
+    subway: ['#47f4e9', '#f55ba6'],
+    greenhouse: ['#62d99b', '#fdd636'],
+  };
+
+  const zones = readCsvObjects(path.join(project.data, 'zones.csv'))
+    .sort((a, b) => Number(a.order ?? 0) - Number(b.order ?? 0))
+    .map((r) => ({
+      id: r.id,
+      name: t(r.name, r.id),
+      order: Number(r.order ?? 0),
+      roofColor: r.roof_color || kvStr(stageKv, 'stage.color.roof', '#1f2536'),
+      roofProfile: (r.roof_profile || kvStr(stageKv, 'stage.roof_profile', '0.6|1|0.45|0.8|0.3|0.7'))
+        .split('|')
+        .map(Number)
+        .filter((v) => Number.isFinite(v)),
+      roofBackAssetId: r.roof_back && assetsById.has(r.roof_back) ? r.roof_back : '',
+      roofFrontAssetId: r.roof_front && assetsById.has(r.roof_front) ? r.roof_front : '',
+      hazeColor: ZONE_HAZE_DEFAULTS[r.id] || '#634471',
+      neons: ZONE_NEON_DEFAULTS[r.id] || ['#f55ba6', '#47f4e9'],
+      glows: glowsByZone.get(r.id) ?? [],
+    }));
+
+  const constellations = readCsvObjects(path.join(project.data, 'constellations.csv'))
+    .map((r) => {
+      const stars = (r.stars || '')
+        .split(';')
+        .map((tok) => tok.trim())
+        .filter(Boolean)
+        .map((tok) => {
+          const [ra, dec, mag, tint] = tok.split(':');
+          return {
+            ra: Number(ra),
+            dec: Number(dec),
+            mag: Number(mag),
+            tint: tint || 'white',
+          };
+        })
+        .filter((st) => Number.isFinite(st.ra) && Number.isFinite(st.dec) && Number.isFinite(st.mag));
+      const edges = (r.edges || '')
+        .split(';')
+        .map((tok) => tok.trim())
+        .filter(Boolean)
+        .map((tok) => tok.split('-').map(Number))
+        .filter(([a, b]) => Number.isInteger(a) && Number.isInteger(b) && a >= 0 && b >= 0 && a < stars.length && b < stars.length);
+      return {
+        id: r.id,
+        name: t(r.name_key, r.id),
+        nameKey: r.name_key || '',
+        hemisphere: r.hemisphere || 'both',
+        stars,
+        edges,
+      };
+    })
+    .filter((c) => c.id && c.stars.length >= 2);
+
+  const stageCities = [
+    { id: 'seoul', name: t('region.seoul', '서울'), lat: 37.5665, lon: 126.978, tzMin: 540 },
+    { id: 'tokyo', name: t('region.tokyo', '도쿄'), lat: 35.6762, lon: 139.6503, tzMin: 540 },
+    { id: 'newyork', name: t('region.newyork', '뉴욕'), lat: 40.7128, lon: -74.006, tzMin: -300 },
+    { id: 'london', name: t('region.london', '런던'), lat: 51.5074, lon: -0.1278, tzMin: 0 },
+    { id: 'sydney', name: t('region.sydney', '시드니'), lat: -33.8688, lon: 151.2093, tzMin: 600 },
+  ];
+
+  const helperCoats = kvStr(artKv, 'art.helper_coats', '')
+    .split('|')
+    .map((s) => s.trim())
+    .filter((id) => id && assetsById.has(id));
+
+  const pickAsset = (id) => (id && assetsById.has(id) ? id : '');
+  const defaultBuyer = buyerPacks.find((b) => b.pack === 'cat') ?? buyerPacks[0] ?? null;
+
+  const stageSim = (zones.length > 0 || skyHours.length > 0 || constellations.length > 0)
+    ? {
+        viewport: {
+          width: kvNum(windowKv, 'window.width', 180),
+          baseHeight: kvNum(windowKv, 'window.base_height', 440),
+          topbarHeight: kvNum(windowKv, 'window.topbar_height', 14),
+          groundHeight: kvNum(stageKv, 'stage.ground_height', 24),
+          poleHeight: kvNum(stageKv, 'stage.pole_height', 350),
+          poleWidth: kvNum(stageKv, 'stage.pole_width', 12),
+          poleTopRise: kvNum(stageKv, 'stage.pole_top_rise', 28),
+          nestWidth: kvNum(stageKv, 'stage.nest_size', 48),
+          nestHeight: kvNum(stageKv, 'stage.nest_height', 22),
+          catSize: kvNum(stageKv, 'stage.cat_size', 32),
+          catGap: kvNum(stageKv, 'stage.cat_gap', 6),
+          helperSize: kvNum(stageKv, 'stage.helper_size', 16),
+          helperGap: kvNum(stageKv, 'stage.helper_gap', 3),
+          roofHeight: kvNum(stageKv, 'stage.roof_height', 75),
+          groundColor: kvStr(windowKv, 'window.color.ground', '#16171d'),
+          skyFallbackColor: kvStr(windowKv, 'window.color.sky', '#27324d'),
+        },
+        sky: {
+          bands: kvNum(skyKv, 'sky.bands', 6),
+          starDensity: kvNum(skyKv, 'sky.star_density', 12),
+          twinkleSec: kvNum(skyKv, 'sky.twinkle_sec', 3),
+          twinkleEvery: kvNum(skyKv, 'sky.twinkle_every', 4),
+          stratoHeight: kvNum(skyKv, 'sky.strato_height', 340),
+          stratoBlend: kvNum(skyKv, 'sky.strato_blend', 48),
+          stratoColor: kvStr(skyKv, 'sky.color.strato', '#0d0c27'),
+          starColor: kvStr(skyKv, 'sky.color.star', '#b9b8c6'),
+          starDimColor: kvStr(skyKv, 'sky.color.star_dim', '#87869a'),
+          ditherStrength: kvNum(skyKv, 'sky.dither_strength', 0.9),
+          milkyIntensity: kvNum(skyKv, 'sky.milky_intensity', 0.95),
+          milkyAngle: kvNum(skyKv, 'sky.milky_angle', -0.32),
+          milkyDrift: kvNum(skyKv, 'sky.milky_drift', 0.008),
+          milkyOuterColor: kvStr(skyKv, 'sky.color.milky_outer', '#4e3e72'),
+          milkyCoreColor: kvStr(skyKv, 'sky.color.milky_core', '#cdacfa'),
+          milkyAccentColor: kvStr(skyKv, 'sky.color.milky_accent', '#f55ba6'),
+          starFieldDensity: kvNum(skyKv, 'sky.star_field_density', 1.0),
+          moonRadius: kvNum(skyKv, 'sky.moon_radius', 9.0),
+          moonGlow: kvNum(skyKv, 'sky.moon_glow', 1.0),
+          cloudStrength: kvNum(skyKv, 'sky.cloud_strength', 0.3),
+          horizonHaze: kvNum(skyKv, 'sky.horizon_haze', 0.55),
+          parallaxPx: kvNum(skyKv, 'sky.parallax_px', 8.0),
+          moteDensity: kvNum(skyKv, 'sky.mote_density', 1.0),
+          stageLightStrength: kvNum(skyKv, 'sky.stage_light_strength', 0.78),
+          constellationAlpha: kvNum(skyKv, 'sky.constellation_alpha', 0.22),
+          glowStrength: kvNum(artKv, 'art.glow_strength', 0.3),
+        },
+        skyHours,
+        zones,
+        constellations,
+        cities: stageCities,
+        assets: {
+          ground: pickAsset(kvStr(artKv, 'art.ground', 'ground')),
+          polePiece: pickAsset(kvStr(artKv, 'art.pole_piece', 'pole_piece')),
+          poleTop: pickAsset(kvStr(artKv, 'art.pole_top', 'pole_top')),
+          poleBase: pickAsset(kvStr(artKv, 'art.pole_base', 'pole_base')),
+          nest: pickAsset(kvStr(artKv, 'art.nest', 'nest')),
+          helper: pickAsset(kvStr(artKv, 'art.helper', 'helper')),
+          helperCoats,
+          defaultCrowAssetId: crowLooks[0]?.frames?.[0]?.assetId ?? '',
+          defaultBuyerPack: defaultBuyer?.pack ?? '',
+        },
+      }
+    : null;
 
   const categories = [...categoriesMap.values()].sort((a, b) => a.order - b.order);
 
@@ -603,7 +806,7 @@ export function loadContract(project) {
     slotsById: new Map(slots.map((s) => [s.id, s])),
     categories,
     remotePresets: rawContract.remotePresets ?? [],
-    simulator: { wears, crowLooks, buyerPacks },
+    simulator: { wears, crowLooks, buyerPacks, stage: stageSim },
     totalAssets: assetsById.size,
   };
 }

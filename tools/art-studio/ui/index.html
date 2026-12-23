@@ -40,6 +40,7 @@
     <aside class="sidebar">
       <div class="nav-tabs">
         <button class="nav-tab active" data-view="catalog">📁 에셋 카탈로그</button>
+        <button class="nav-tab" data-view="stage-sim">🌃 배경·하늘 조립</button>
         <button class="nav-tab" data-view="wear-sim">👒 착장 시뮬레이터</button>
         <button class="nav-tab" data-view="buyer-sim">🐱 상인 레이어 조합</button>
         <button class="nav-tab" data-view="remote">🎮 인게임 리모컨</button>
@@ -95,6 +96,208 @@
             <p>선택한 슬롯의 듀얼 배경 프리뷰, Before/After 어니언스킨 비교, Aseprite 원클릭 열기, 자동 규격 검수 및 원클릭 승인을 진행할 수 있습니다.</p>
           </div>
           <div class="inspector-content hidden" id="inspectorContent"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 1.5: STAGE, SKY & CONSTELLATION COMPOSER -->
+      <section class="view" id="view-stage-sim">
+        <div class="sim-layout stage-sim-layout">
+          <div class="sim-controls stage-sim-controls">
+            <h2>🌃 배경·하늘·별자리 조립 시뮬레이터</h2>
+            <p class="muted">24시간 하늘 변화, 실제 천구 별자리, 음력 달, 5단 원근 도시, 구역 지붕(Back/Front), 전경 무대와 라이팅을 인게임과 동일하게 조립해 검수합니다.</p>
+
+            <div class="stage-ctrl-group">
+              <div class="stage-group-head">
+                <strong>🕒 시간 흐름 (24시간)</strong>
+                <span class="stage-val-pill" id="stageHourLabel">22:30</span>
+              </div>
+              <input type="range" id="stageHourSlider" min="0" max="24" step="0.1" value="22.5" />
+              <div class="stage-chip-row" id="stageTimePresets">
+                <button type="button" class="chip" data-hour="2">심야 02시</button>
+                <button type="button" class="chip" data-hour="6">새벽 06시</button>
+                <button type="button" class="chip" data-hour="9">아침 09시</button>
+                <button type="button" class="chip" data-hour="12">낮 12시</button>
+                <button type="button" class="chip" data-hour="18.5">노을 18:30</button>
+                <button type="button" class="chip" data-hour="21.5">밤 21:30</button>
+              </div>
+              <div class="sim-row">
+                <button type="button" class="btn btn-sm btn-accent" id="btnStagePlayTime">▶ 시간 흐름 재생</button>
+                <select id="stageTimeSpeed" class="mini-select" title="시간 흐름 속도">
+                  <option value="0.6">0.6h/초 (느림)</option>
+                  <option value="1.6" selected>1.6h/초 (보통)</option>
+                  <option value="3.5">3.5h/초 (빠름)</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-ghost" id="btnStageNowTime">현재 시각</button>
+              </div>
+            </div>
+
+            <div class="stage-ctrl-group">
+              <div class="stage-group-head">
+                <strong>✨ 천구 별자리 &amp; 음력 달</strong>
+                <span class="stage-val-pill" id="stageMoonLabel">보름 100%</span>
+              </div>
+              <div class="stage-two-col">
+                <label class="field">
+                  <span>관측 도시</span>
+                  <select id="stageCity"></select>
+                </label>
+                <label class="field">
+                  <span>관측 계절(월)</span>
+                  <select id="stageMonth">
+                    <option value="1">1월 (겨울 · 오리온)</option>
+                    <option value="2">2월 (겨울)</option>
+                    <option value="3">3월 (봄 · 사자)</option>
+                    <option value="4">4월 (봄 · 까마귀자리)</option>
+                    <option value="5">5월 (봄 · 목동/처녀)</option>
+                    <option value="6">6월 (초여름)</option>
+                    <option value="7">7월 (여름 · 백조/전갈)</option>
+                    <option value="8">8월 (여름 · 은하수)</option>
+                    <option value="9">9월 (가을)</option>
+                    <option value="10">10월 (가을 · 페가수스)</option>
+                    <option value="11">11월 (늦가을)</option>
+                    <option value="12">12월 (겨울 · 쌍둥이)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="stage-group-head" style="margin-top:4px">
+                <span class="muted" style="font-size:11px">관측 방위각</span>
+                <span class="stage-val-pill" id="stageFacingLabel">남쪽 180°</span>
+              </div>
+              <input type="range" id="stageFacingSlider" min="0" max="360" step="5" value="180" />
+              <div class="stage-chip-row" id="stageFacingPresets">
+                <button type="button" class="chip" data-facing="0">북 0°</button>
+                <button type="button" class="chip" data-facing="90">동 90°</button>
+                <button type="button" class="chip active" data-facing="180">남 180°</button>
+                <button type="button" class="chip" data-facing="270">서 270°</button>
+              </div>
+              <div class="stage-group-head" style="margin-top:6px">
+                <span class="muted" style="font-size:11px">음력 달 위상 (신월↔보름↔그믐)</span>
+                <button type="button" class="mini-link" id="btnStageRealMoon">실제 음력</button>
+              </div>
+              <input type="range" id="stageMoonSlider" min="0" max="1" step="0.01" value="0.22" />
+              <div class="sim-row">
+                <label class="check"><input type="checkbox" id="stageConstGuide" /> 전체 별자리 항상 켜기</label>
+                <label class="check"><input type="checkbox" id="stageAllLabels" /> 이름 항상 표시</label>
+              </div>
+            </div>
+
+            <div class="stage-ctrl-group">
+              <div class="stage-group-head">
+                <strong>🏙️ 구역 · 날씨 · 하늘 이벤트</strong>
+              </div>
+              <label class="field">
+                <span>구역 배경 (8종)</span>
+                <select id="stageZone"></select>
+              </label>
+              <div class="stage-two-col">
+                <label class="field">
+                  <span>날씨</span>
+                  <select id="stageWeather">
+                    <option value="clear">맑음</option>
+                    <option value="neon_rain">네온 비 (노면 반사)</option>
+                    <option value="neon_snow">네온 첫눈</option>
+                    <option value="meteor_shower">유성우</option>
+                    <option value="aurora">오로라</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>하늘 이벤트</span>
+                  <select id="stageSkyEvent">
+                    <option value="none">평시</option>
+                    <option value="alley_blackout">골목 정전 (별 부스트)</option>
+                    <option value="night_surge">야시장 폭등</option>
+                    <option value="meteor_shower">유성우 이벤트</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="stage-ctrl-group">
+              <div class="stage-group-head">
+                <strong>🎬 무대 조립 · 창 크기 · 시차</strong>
+              </div>
+              <div class="stage-two-col">
+                <label class="field">
+                  <span>뷰포트 크기</span>
+                  <select id="stageViewportSize">
+                    <option value="180x520" selected>실제 1080p (180×520)</option>
+                    <option value="180x620">성층권 확장 (180×620)</option>
+                    <option value="280x520">와이드 확장 (280×520)</option>
+                    <option value="180x440">최소 하한 (180×440)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>전봇대 투자 데코</span>
+                  <select id="stageDecorTier">
+                    <option value="none">없음 (기본)</option>
+                    <option value="early">초반 4종</option>
+                    <option value="full" selected>풀업글 12종</option>
+                  </select>
+                </label>
+              </div>
+              <div class="stage-two-col">
+                <label class="field">
+                  <span>까마귀 형태</span>
+                  <select id="stageCrowForm"></select>
+                </label>
+                <label class="field">
+                  <span>상인 포즈 · 조수</span>
+                  <select id="stageCatPose">
+                    <option value="front">상인 앞면 (front)</option>
+                    <option value="back">상인 뒷면 (back)</option>
+                    <option value="ledger">상인 장부 (ledger)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="stage-group-head" style="margin-top:4px">
+                <label class="check"><input type="checkbox" id="stageMouseParallax" checked /> 마우스 5단 시차</label>
+                <span class="stage-val-pill" id="stageParallaxLabel">0px</span>
+              </div>
+              <input type="range" id="stageParallaxSlider" min="-12" max="12" step="0.5" value="0" />
+            </div>
+          </div>
+
+          <div class="sim-stage stage-sim-stage">
+            <div class="stage-canvas-frame">
+              <div class="stage-frame-head">
+                <span class="preview-tag-inline" id="stagePreviewBadge">COMPOSITE (2x · 인게임 Z-순서)</span>
+                <div class="seg-group" id="stageZoomGroup">
+                  <button type="button" class="seg-btn active" data-stage-zoom="fit">화면 맞춤</button>
+                  <button type="button" class="seg-btn" data-stage-zoom="1">1x</button>
+                  <button type="button" class="seg-btn" data-stage-zoom="2">2x</button>
+                </div>
+              </div>
+              <div class="stage-canvas-wrap">
+                <canvas id="simStageCanvas" class="fit" width="360" height="1040"></canvas>
+              </div>
+            </div>
+
+            <div class="stage-info-panel">
+              <div class="stage-info-block">
+                <div class="section-label" style="margin-top:0">🧩 레이어 분해 · 조립 토글</div>
+                <div class="layer-toggle-grid">
+                  <label class="check"><input type="checkbox" id="stageLayerSkyShader" checked /> 하늘 셰이더(은하수·달)</label>
+                  <label class="check"><input type="checkbox" id="stageLayerConstellations" checked /> 실제 천구 별자리</label>
+                  <label class="check"><input type="checkbox" id="stageLayerSkylines" checked /> 5단 원경 스카이라인</label>
+                  <label class="check"><input type="checkbox" id="stageLayerRoofBack" checked /> 지붕 Back + 글로우</label>
+                  <label class="check"><input type="checkbox" id="stageLayerRoofFront" checked /> 지붕 Front</label>
+                  <label class="check"><input type="checkbox" id="stageLayerForeground" checked /> 전경(땅·전봇대·둥지)</label>
+                  <label class="check"><input type="checkbox" id="stageLayerLight" checked /> 선택적 2D 라이팅</label>
+                  <label class="check"><input type="checkbox" id="stageLayoutGuides" /> 성층권·지평선 가이드</label>
+                </div>
+              </div>
+              <div class="stage-info-block">
+                <div class="section-label" style="margin-top:0">✨ 현재 밤하늘 실제 별자리 (클릭해 강조)</div>
+                <div class="stage-chip-row" id="stageConstellationChips"></div>
+              </div>
+              <div class="stage-info-block">
+                <div class="section-label" style="margin-top:0">🗂️ 조립 중인 에셋 슬롯 (클릭해 교체·검수)</div>
+                <div class="stage-chip-row" id="stageUsedAssets"></div>
+              </div>
+              <div class="anchor-readout" id="stageSimReadout">로딩 중...</div>
+              <div class="muted" style="font-size:11px;line-height:1.45">팁: 평소엔 별자리 선과 이름이 숨겨져 있습니다. 밤하늘 별 근처에 마우스를 올리면 선이 그려지며 빛나고 이름이 서서히 떠오르며, 치우면 역순으로 사라집니다.</div>
+            </div>
+          </div>
         </div>
       </section>
 
