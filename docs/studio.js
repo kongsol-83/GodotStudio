@@ -105,6 +105,9 @@ const app = {
     viewH: 520,
     scale: 2,
     zoomMode: 'fit',
+    unlockedZones: 8,
+    scrollX: 0,
+    maxScroll: 0,
     mouseParallax: true,
     parallax: { x: 0, y: 0 },
     targetParallax: { x: 0, y: 0 },
@@ -126,6 +129,7 @@ const app = {
       skylines: true,
       roofBack: true,
       roofFront: true,
+      worldInfra: true,
       foreground: true,
       stageLight: true,
     },
@@ -471,6 +475,7 @@ async function detectAndBoot() {
 }
 
 function renderAll() {
+  $('#navSound')?.classList.toggle('hidden', app.staticMode);
   renderTopbar();
   renderSidebar();
   renderCatalog();
@@ -1033,6 +1038,12 @@ function bindInspectorEvents(slot) {
     if (m && app.state?.simulator?.stage?.zones?.some((z) => z.id === m[1])) {
       app.stage.zoneId = m[1];
       if ($('#stageZone')) $('#stageZone').value = m[1];
+    } else if (/^(infra_|seam_|frontier_)/.test(slot.id)) {
+      app.stage.viewW = 900;
+      app.stage.viewH = 520;
+      app.stage.scale = 1;
+      app.stage.unlockedZones = app.state?.simulator?.stage?.zones?.length || 8;
+      if ($('#stageViewportSize')) $('#stageViewportSize').value = '900x520';
     }
     switchView('stage-sim');
   });
@@ -1760,6 +1771,20 @@ function syncStageLabels() {
   if ($('#stageMoonLabel')) $('#stageMoonLabel').textContent = formatMoonPhase(st.lunarCycle);
   if ($('#stageMoonSlider')) $('#stageMoonSlider').value = st.lunarCycle.toFixed(2);
   if ($('#stageParallaxLabel')) $('#stageParallaxLabel').textContent = `${Math.round(st.parallax.x)}px`;
+  if ($('#stageUnlockedLabel')) $('#stageUnlockedLabel').textContent = `${st.unlockedZones}구역 + 1잠금`;
+  if ($('#stageUnlockedZones')) $('#stageUnlockedZones').value = String(st.unlockedZones);
+  if ($('#stageScrollLabel')) $('#stageScrollLabel').textContent = `${Math.round(st.scrollX)} / ${Math.round(st.maxScroll)}px`;
+  const scSlider = $('#stageScrollSlider');
+  if (scSlider) {
+    scSlider.max = String(Math.round(st.maxScroll));
+    scSlider.value = String(Math.round(Math.min(st.scrollX, st.maxScroll)));
+    scSlider.disabled = st.maxScroll <= 0.5;
+  }
+  const vpVal = `${st.viewW}x${st.viewH}`;
+  $$('#stageWidthPresets [data-vp]').forEach((b) =>
+    b.classList.toggle('active', b.dataset.vp === vpVal),
+  );
+  $('#stageSimStage')?.classList.toggle('wide-mode', st.viewW >= 540);
   $$('#stageFacingPresets [data-facing]').forEach((b) =>
     b.classList.toggle('active', Math.abs(Number(b.dataset.facing) - st.facingDeg) < 1),
   );
@@ -1855,10 +1880,48 @@ function populateStageSim() {
   $('#stageDecorTier').addEventListener('change', (e) => { st.decorTier = e.target.value; renderStageSimFrame(true); });
   $('#stageCrowForm').addEventListener('change', (e) => { st.crowAssetId = e.target.value; renderStageSimFrame(true); });
   $('#stageCatPose').addEventListener('change', (e) => { st.catPose = e.target.value; renderStageSimFrame(true); });
-  $('#stageViewportSize').addEventListener('change', (e) => {
-    const [w, h] = String(e.target.value).split('x').map(Number);
+
+  const applyViewportPreset = (vpStr) => {
+    const [w, h] = String(vpStr).split('x').map(Number);
     st.viewW = w || 180;
     st.viewH = h || 520;
+    if (st.zoomMode === 'fit') {
+      st.scale = st.viewW > 540 ? 1 : 2;
+    }
+    if ($('#stageViewportSize')) $('#stageViewportSize').value = `${st.viewW}x${st.viewH}`;
+    syncStageLabels();
+    renderStageSimFrame(true);
+  };
+  $('#stageViewportSize').addEventListener('change', (e) => applyViewportPreset(e.target.value));
+  $('#stageWidthPresets')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-vp]');
+    if (!btn) return;
+    applyViewportPreset(btn.dataset.vp);
+  });
+
+  const unlockedEl = $('#stageUnlockedZones');
+  if (unlockedEl) {
+    unlockedEl.max = String(Math.max(1, stageCfg.zones.length));
+    unlockedEl.value = String(Math.min(st.unlockedZones, stageCfg.zones.length));
+    unlockedEl.addEventListener('input', (e) => {
+      st.unlockedZones = Number(e.target.value) || 1;
+      syncStageLabels();
+      renderStageSimFrame(true);
+    });
+  }
+  $('#stageScrollSlider')?.addEventListener('input', (e) => {
+    st.scrollX = Number(e.target.value) || 0;
+    syncStageLabels();
+    renderStageSimFrame(true);
+  });
+  $('#stageScrollPresets')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-scroll]');
+    if (!btn) return;
+    const mode = btn.dataset.scroll;
+    if (mode === '0') st.scrollX = 0;
+    else if (mode === 'mid') st.scrollX = Math.round(st.maxScroll * 0.5);
+    else if (mode === 'max') st.scrollX = Math.round(st.maxScroll);
+    syncStageLabels();
     renderStageSimFrame(true);
   });
 
@@ -1866,7 +1929,7 @@ function populateStageSim() {
     const btn = e.target.closest('[data-stage-zoom]');
     if (!btn) return;
     st.zoomMode = btn.dataset.stageZoom;
-    st.scale = st.zoomMode === '1' ? 1 : 2;
+    st.scale = st.zoomMode === '1' ? 1 : (st.zoomMode === '2' ? 2 : (st.viewW > 540 ? 1 : 2));
     $$('#stageZoomGroup [data-stage-zoom]').forEach((b) => b.classList.toggle('active', b === btn));
     $('#simStageCanvas')?.classList.toggle('fit', st.zoomMode === 'fit');
     renderStageSimFrame(true);
@@ -1899,6 +1962,7 @@ function populateStageSim() {
   bindLayer('#stageLayerSkylines', 'skylines');
   bindLayer('#stageLayerRoofBack', 'roofBack');
   bindLayer('#stageLayerRoofFront', 'roofFront');
+  bindLayer('#stageLayerWorldInfra', 'worldInfra');
   bindLayer('#stageLayerForeground', 'foreground');
   bindLayer('#stageLayerLight', 'stageLight');
   $('#stageLayoutGuides').addEventListener('change', (e) => { st.showLayoutGuides = e.target.checked; renderStageSimFrame(true); });
@@ -1979,6 +2043,7 @@ async function ensureStageImages(stageCfg) {
   const defaultBuyer = app.state.simulator.buyerPacks.find((b) => b.pack === (stageCfg.assets.defaultBuyerPack || 'cat')) ?? app.state.simulator.buyerPacks[0];
   const catSideId = defaultBuyer?.sides?.find((f) => f.tag === st.catPose)?.assetId || defaultBuyer?.sides?.[0]?.assetId || '';
   const helperId = stageCfg.assets.helperCoats?.[0] || stageCfg.assets.helper || '';
+  const isWide = st.viewW > (stageCfg.panorama?.bayWidth ?? 180) + 0.5 || st.scrollX > 0.5;
 
   const spec = {
     roofBack: zone?.roofBackAssetId || '',
@@ -1991,17 +2056,38 @@ async function ensureStageImages(stageCfg) {
     crow: st.crowAssetId || '',
     catSide: catSideId,
     helper: helperId,
+    frontierBack: isWide ? (stageCfg.assets.frontierBack || '') : '',
+    frontierFront: isWide ? (stageCfg.assets.frontierFront || '') : '',
+    frontierBeacon: isWide ? (stageCfg.assets.frontierBeacon || '') : '',
   };
-  const key = `${app.cacheBust}|${Object.values(spec).join(',')}`;
+  const key = `${app.cacheBust}|${isWide ? 'wide' : 'compact'}|${Object.values(spec).join(',')}`;
   if (st.assetsKey === key) return spec;
   st.assetsKey = key;
 
-  const entries = await Promise.all(
+  const baseEntries = await Promise.all(
     Object.entries(spec).map(async ([k, aid]) => [k, aid ? await loadAssetImage(aid, 'live') : null]),
   );
   if (st.assetsKey !== key) return spec;
   const imgs = {};
-  for (const [k, img] of entries) imgs[k] = img;
+  for (const [k, img] of baseEntries) imgs[k] = img;
+
+  if (isWide) {
+    const roofBackEntries = await Promise.all(
+      stageCfg.zones.map(async (z) => [z.id, z.roofBackAssetId ? await loadAssetImage(z.roofBackAssetId, 'live') : null]),
+    );
+    const roofFrontEntries = await Promise.all(
+      stageCfg.zones.map(async (z) => [z.id, z.roofFrontAssetId ? await loadAssetImage(z.roofFrontAssetId, 'live') : null]),
+    );
+    const infraIds = [...new Set((stageCfg.worldInfra ?? []).map((r) => r.assetId).filter(Boolean))];
+    const seamIds = [...new Set((stageCfg.worldInfra ?? []).map((r) => r.seamAsset).filter(Boolean))];
+    const infraEntries = await Promise.all(infraIds.map(async (aid) => [aid, await loadAssetImage(aid, 'live')]));
+    const seamEntries = await Promise.all(seamIds.map(async (aid) => [aid, await loadAssetImage(aid, 'live')]));
+    if (st.assetsKey !== key) return spec;
+    imgs.roofBacks = Object.fromEntries(roofBackEntries);
+    imgs.roofFronts = Object.fromEntries(roofFrontEntries);
+    imgs.infras = Object.fromEntries(infraEntries);
+    imgs.seams = Object.fromEntries(seamEntries);
+  }
   st.imgs = imgs;
   return spec;
 }
@@ -2031,6 +2117,8 @@ async function renderStageSimFrame(forceImmediate = false) {
     viewW: st.viewW,
     viewH: st.viewH,
     scale: st.scale,
+    unlockedZones: st.unlockedZones,
+    scrollX: st.scrollX,
     parallax: st.parallax,
     hoverPt: st.hoverPt,
     hoveredChipId: st.hoveredChipId,
@@ -2042,8 +2130,19 @@ async function renderStageSimFrame(forceImmediate = false) {
 
   if (!res) return;
 
+  if (res.panorama) {
+    const newMax = Math.round(res.panorama.maxScroll || 0);
+    const newScroll = Math.round(res.panorama.scrollX || 0);
+    if (st.maxScroll !== newMax || Math.abs(st.scrollX - newScroll) > 0.5) {
+      st.maxScroll = newMax;
+      st.scrollX = newScroll;
+      syncStageLabels();
+    }
+  }
+
   if ($('#stagePreviewBadge')) {
-    $('#stagePreviewBadge').textContent = `${res.zone.name} · ${st.viewW}×${st.viewH} (${st.scale}x) · ${formatStageHour(st.hour)}`;
+    const panTag = res.panorama && !res.panorama.isCompact ? ` · ${res.panorama.bays.length}베이 FOV ${res.fovDeg}°` : '';
+    $('#stagePreviewBadge').textContent = `${res.zone.name} · ${st.viewW}×${st.viewH} (${st.scale}x)${panTag} · ${formatStageHour(st.hour)}`;
   }
 
   const constKey = `${st.pinnedConstellationId}|${res.constellations.map((c) => c.id).join(',')}`;
@@ -2065,7 +2164,8 @@ async function renderStageSimFrame(forceImmediate = false) {
     }
   }
 
-  const zoneAssetsKey = `${res.zone.id}|${spec.roofBack}|${spec.roofFront}|${spec.crow}|${spec.catSide}`;
+  const panModeKey = res.panorama && !res.panorama.isCompact ? `wide:${res.panorama.bays.map((b) => b.zoneId || b.kind).join(',')}` : 'compact';
+  const zoneAssetsKey = `${res.zone.id}|${panModeKey}|${spec.roofBack}|${spec.roofFront}|${spec.crow}|${spec.catSide}`;
   if (forceImmediate || st.lastZoneAssetsKey !== zoneAssetsKey) {
     st.lastZoneAssetsKey = zoneAssetsKey;
     const usedBox = $('#stageUsedAssets');
@@ -2080,8 +2180,21 @@ async function renderStageSimFrame(forceImmediate = false) {
         ['까마귀', spec.crow],
         ['상인 미니', spec.catSide],
         ['조수', spec.helper],
-      ].filter(([, aid]) => Boolean(aid));
+      ];
+      if (res.panorama && !res.panorama.isCompact) {
+        const infraByZone = new Map((stageCfg.worldInfra ?? []).map((r) => [r.zoneId, r]));
+        for (const bay of res.panorama.bays.slice(1)) {
+          if (bay.unlocked) {
+            const inf = infraByZone.get(bay.zoneId);
+            if (inf?.assetId) pairs.push([`타워(${bay.zoneId})`, inf.assetId]);
+          } else if (spec.frontierBeacon) {
+            pairs.push(['잠금 비콘', spec.frontierBeacon]);
+            break;
+          }
+        }
+      }
       usedBox.innerHTML = pairs
+        .filter(([, aid]) => Boolean(aid))
         .map(([label, aid]) => `<button type="button" class="chip asset-jump" data-jump-slot="${aid}" title="클릭해 카탈로그에서 교체·검수">${label}: ${aid}</button>`)
         .join('');
     }
@@ -2092,9 +2205,12 @@ async function renderStageSimFrame(forceImmediate = false) {
     const city = stageCfg.cities.find((c) => c.id === st.cityId);
     const starsPct = Math.round(res.starsRate * 100);
     const moonTxt = res.moonVis ? `${formatMoonPhase(st.lunarCycle)}` : '달 숨김(주간/우천)';
+    const panTxt = res.panorama && !res.panorama.isCompact
+      ? ` | 파노라마 ${res.panorama.unlockedVisible}해금+${res.panorama.lockedVisible}잠금 · 스크롤 ${Math.round(res.panorama.scrollX)}/${Math.round(res.panorama.maxScroll)}px · FOV ${res.fovDeg}°`
+      : '';
     readout.textContent =
       `zone=${res.zone.id} | ${st.month}월 ${formatStageHour(st.hour)} | ${city?.name || st.cityId} ${formatFacingDeg(st.facingDeg)} | ` +
-      `별 가시도 ${starsPct}% · ${moonTxt} · 별자리 ${res.constellations.length}개 · 시차 (${st.parallax.x.toFixed(1)}, ${st.parallax.y.toFixed(1)})`;
+      `별 가시도 ${starsPct}% · ${moonTxt} · 별자리 ${res.constellations.length}개 · 시차 (${st.parallax.x.toFixed(1)}, ${st.parallax.y.toFixed(1)})${panTxt}`;
   }
 }
 
@@ -2152,6 +2268,26 @@ function switchView(viewName) {
   }
   if (viewName === 'wear-sim') drawCrowWearSim();
   if (viewName === 'buyer-sim') drawBuyerSim();
+  if (viewName === 'sound') showSoundView();
+  else soundModule?.onHideSound();
+}
+
+// 사운드 미리듣기는 로컬 서버(오디오 API)에서만 동작한다. 모듈은 처음 열 때만 불러 온다(정적 공개판에는 포함되지 않는다)
+let soundModule = null;
+async function showSoundView() {
+  if (app.staticMode) {
+    $('#sndDetail').innerHTML = '<div class="empty-inspector"><div class="empty-icon">🔇</div><h3>로컬 Art Studio 전용</h3><p>사운드 미리듣기는 PC 의 art-studio.cmd(또는 npm run art-studio -- serve)에서 동작합니다.</p></div>';
+    return;
+  }
+  try {
+    if (!soundModule) {
+      soundModule = await import('./sound-preview.js');
+      soundModule.initSoundPreview({ $, $$, api, toast });
+    }
+    soundModule.onShowSound();
+  } catch (e) {
+    toast(`사운드 미리듣기를 여는 데 실패했습니다: ${e.message}`, 'error');
+  }
 }
 
 let remoteInitialized = false;

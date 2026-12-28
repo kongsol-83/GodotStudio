@@ -44,6 +44,7 @@
         <button class="nav-tab" data-view="wear-sim">👒 착장 시뮬레이터</button>
         <button class="nav-tab" data-view="buyer-sim">🐱 상인 레이어 조합</button>
         <button class="nav-tab" data-view="remote">🎮 인게임 리모컨</button>
+        <button class="nav-tab" data-view="sound" id="navSound">🔊 사운드 미리듣기</button>
       </div>
 
       <div id="catalogSidebarControls">
@@ -214,15 +215,25 @@
 
             <div class="stage-ctrl-group">
               <div class="stage-group-head">
-                <strong>🎬 무대 조립 · 창 크기 · 시차</strong>
+                <strong>🎬 무대 조립 · 1620px 파노라마 · 시차</strong>
+              </div>
+              <div class="stage-chip-row" id="stageWidthPresets">
+                <button type="button" class="chip active" data-vp="180x520">180px</button>
+                <button type="button" class="chip" data-vp="360x520">360px</button>
+                <button type="button" class="chip" data-vp="540x520">540px</button>
+                <button type="button" class="chip" data-vp="900x520">900px</button>
+                <button type="button" class="chip" data-vp="1620x520">1620px</button>
               </div>
               <div class="stage-two-col">
                 <label class="field">
                   <span>뷰포트 크기</span>
                   <select id="stageViewportSize">
-                    <option value="180x520" selected>실제 1080p (180×520)</option>
+                    <option value="180x520" selected>컴팩트 1베이 (180×520)</option>
+                    <option value="360x520">파노라마 2베이 (360×520)</option>
+                    <option value="540x520">파노라마 3베이 (540×520)</option>
+                    <option value="900x520">파노라마 5베이 (900×520)</option>
+                    <option value="1620x520">풀 와이드 9베이 (1620×520)</option>
                     <option value="180x620">성층권 확장 (180×620)</option>
-                    <option value="280x520">와이드 확장 (280×520)</option>
                     <option value="180x440">최소 하한 (180×440)</option>
                   </select>
                 </label>
@@ -234,6 +245,21 @@
                     <option value="full" selected>풀업글 12종</option>
                   </select>
                 </label>
+              </div>
+              <div class="stage-group-head" style="margin-top:4px">
+                <span class="muted" style="font-size:11px">해금 구역 수 (+ COMING SOON)</span>
+                <span class="stage-val-pill" id="stageUnlockedLabel">8구역 + 1잠금</span>
+              </div>
+              <input type="range" id="stageUnlockedZones" min="1" max="8" step="1" value="8" />
+              <div class="stage-group-head" style="margin-top:4px">
+                <span class="muted" style="font-size:11px">수평 파노라마 스크롤</span>
+                <span class="stage-val-pill" id="stageScrollLabel">0 / 0px</span>
+              </div>
+              <input type="range" id="stageScrollSlider" min="0" max="0" step="10" value="0" disabled />
+              <div class="stage-chip-row" id="stageScrollPresets">
+                <button type="button" class="chip" data-scroll="0">둥지 (0)</button>
+                <button type="button" class="chip" data-scroll="mid">중앙 (Mid)</button>
+                <button type="button" class="chip" data-scroll="max">끝 (Max)</button>
               </div>
               <div class="stage-two-col">
                 <label class="field">
@@ -257,7 +283,7 @@
             </div>
           </div>
 
-          <div class="sim-stage stage-sim-stage">
+          <div class="sim-stage stage-sim-stage" id="stageSimStage">
             <div class="stage-canvas-frame">
               <div class="stage-frame-head">
                 <span class="preview-tag-inline" id="stagePreviewBadge">COMPOSITE (2x · 인게임 Z-순서)</span>
@@ -277,10 +303,11 @@
                 <div class="section-label" style="margin-top:0">🧩 레이어 분해 · 조립 토글</div>
                 <div class="layer-toggle-grid">
                   <label class="check"><input type="checkbox" id="stageLayerSkyShader" checked /> 하늘 셰이더(은하수·달)</label>
-                  <label class="check"><input type="checkbox" id="stageLayerConstellations" checked /> 실제 천구 별자리</label>
+                  <label class="check"><input type="checkbox" id="stageLayerConstellations" checked /> 실제 천구 별자리 (260° 광시야)</label>
                   <label class="check"><input type="checkbox" id="stageLayerSkylines" checked /> 5단 원경 스카이라인</label>
                   <label class="check"><input type="checkbox" id="stageLayerRoofBack" checked /> 지붕 Back + 글로우</label>
                   <label class="check"><input type="checkbox" id="stageLayerRoofFront" checked /> 지붕 Front</label>
+                  <label class="check"><input type="checkbox" id="stageLayerWorldInfra" checked /> 전송탑 · 현수선 · 잠금 구획</label>
                   <label class="check"><input type="checkbox" id="stageLayerForeground" checked /> 전경(땅·전봇대·둥지)</label>
                   <label class="check"><input type="checkbox" id="stageLayerLight" checked /> 선택적 2D 라이팅</label>
                   <label class="check"><input type="checkbox" id="stageLayoutGuides" /> 성층권·지평선 가이드</label>
@@ -437,6 +464,29 @@
               </div>
               <pre class="remote-log" id="remoteLog">대기 중...</pre>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: SOUND PREVIEW (sounds.csv · 오디오 에셋 · 수학 합성 레시피) -->
+      <section class="view" id="view-sound">
+        <div class="snd-list-pane">
+          <div class="snd-toolbar">
+            <input id="sndSearch" type="search" placeholder="소리 ID·에셋 검색..." />
+            <div class="snd-cats" id="sndCats"></div>
+            <label class="snd-master">🔊 마스터
+              <input type="range" id="sndMaster" min="0" max="100" value="70" />
+              <span id="sndMasterVal">70%</span>
+            </label>
+            <div class="snd-hint muted">↑↓ 선택 · Space 게임 믹스 재생 · Esc 정지</div>
+          </div>
+          <div class="snd-list" id="sndList"></div>
+        </div>
+        <div class="snd-detail" id="sndDetail">
+          <div class="empty-inspector">
+            <div class="empty-icon">🔊</div>
+            <h3>왼쪽에서 소리를 선택하세요</h3>
+            <p>sounds.csv 의 볼륨·피치 흔들림·변형 풀을 인게임과 같은 규칙으로 재생하고, 스펙트로그램과 라우드니스·수학 합성 레시피 검사 결과를 함께 봅니다.</p>
           </div>
         </div>
       </section>
