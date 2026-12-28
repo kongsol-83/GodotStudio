@@ -7,9 +7,10 @@ description: Windows 출시 빌드 생성 및 최종 품질 점검. export 템�
 
 ## 1. 사전 게이트
 
-1. 전체 검증 통과 확인: `npm run check -- <slug>` (`LINT`, `DATA`, `SCENES`, `ENGINE`, `TESTS` 전부 PASS).
-2. 다국어 지원 프로젝트라면 로케일 점검: `node tools/dev/strings-locale.mjs <slug> en` (누락 번역·포맷 자리표시자 불일치 검사).
-3. `npm run export -- templates`로 Godot 4.7.2 Windows 내보내기 템플릿 설치 여부 확인.
+1. 전체 검증 및 다국어 엄격 게이트 통과 확인: `npm run check -- <slug> --strict-l10n` (`LINT`, `DATA`, `SCENES`, `ENGINE`, `TESTS` 전부 PASS + 미번역 다국어 공백 0건).
+2. 다국어 지원 프로젝트라면 지원 언어별 로케일 점검: `node tools/dev/strings-locale.mjs <slug> en` (`ja`, `zh_cn`, `zh_tw` 등 전체 지원 언어의 누락 번역·포맷 자리표시자 불일치 검사 후 미번역 행을 일괄 채움).
+3. 필요 시 최종 릴리즈 화면 확인용 `npm run capture -- <slug>` 실행.
+4. `npm run export -- templates`로 Godot 4.7.2 Windows 내보내기 템플릿 설치 여부 확인.
 
 ## 2. Windows 빌드 및 감사
 

@@ -20,6 +20,15 @@ import { timingSafePasswordEqual } from './crypto.mjs';
 import { exportArtKit, importArtKit } from './kit.mjs';
 import { getLiveGameStatus, pingAssetReload, sendGameCommand } from './probe-bridge.mjs';
 import {
+  AUDIO_MIME,
+  findAudioAsset,
+  loadSoundCatalog,
+  parseByteRange,
+  soundAnalysis,
+  soundLevels,
+  soundSpectrogramPng,
+} from './sounds.mjs';
+import {
   atomicWriteFile,
   getSlotState,
   loadManifest,
@@ -189,6 +198,9 @@ export function createArtStudioServer(project, options = {}) {
       if (method === 'GET' && pathname === '/stage-renderer.js') {
         return sendBytes(res, 200, 'application/javascript; charset=utf-8', readFileSync(path.join(UI_DIR, 'stage-renderer.js')));
       }
+      if (method === 'GET' && pathname === '/sound-preview.js') {
+        return sendBytes(res, 200, 'application/javascript; charset=utf-8', readFileSync(path.join(UI_DIR, 'sound-preview.js')));
+      }
 
       // Auth endpoints (always accessible)
       if (method === 'GET' && pathname === '/api/auth/status') {
@@ -277,6 +289,46 @@ export function createArtStudioServer(project, options = {}) {
         }
         if (!existsSync(file)) return sendJson(res, 404, { error: '이미지 파일이 없습니다' });
         return sendBytes(res, 200, 'image/png', readFileSync(file));
+      }
+
+      // Sound preview (sounds.csv + audio assets + math recipes)
+      if (method === 'GET' && pathname === '/api/sounds') {
+        const cat = loadSoundCatalog(project);
+        return sendJson(res, 200, { categories: cat.categories, sounds: cat.sounds, tracks: cat.tracks });
+      }
+      if (method === 'GET' && pathname === '/api/sound-levels') {
+        return sendJson(res, 200, soundLevels(project));
+      }
+      const soundInfoMatch = pathname.match(/^\/api\/sound\/([^/]+)\/(info|spectrogram\.png)$/);
+      if (method === 'GET' && soundInfoMatch) {
+        const assetId = soundInfoMatch[1];
+        if (soundInfoMatch[2] === 'info') {
+          const info = soundAnalysis(project, assetId);
+          if (!info) return sendJson(res, 404, { error: '오디오 에셋을 찾을 수 없습니다' });
+          return sendJson(res, 200, info);
+        }
+        const png = soundSpectrogramPng(project, assetId);
+        if (!png) return sendJson(res, 404, { error: '스펙트로그램을 만들 수 없는 에셋입니다(WAV 만 지원)' });
+        return sendBytes(res, 200, 'image/png', png);
+      }
+      const soundFileMatch = pathname.match(/^\/api\/sound-file\/([^/]+)$/);
+      if (method === 'GET' && soundFileMatch) {
+        const asset = findAudioAsset(project, soundFileMatch[1]);
+        if (!asset) return sendJson(res, 404, { error: '오디오 파일이 없습니다' });
+        const buf = readFileSync(asset.abs);
+        const mime = AUDIO_MIME[path.extname(asset.abs).slice(1).toLowerCase()] ?? 'application/octet-stream';
+        const range = parseByteRange(req.headers.range, buf.length);
+        if (req.headers.range && !range) {
+          res.writeHead(416, { 'content-range': `bytes */${buf.length}` });
+          return res.end();
+        }
+        if (range) {
+          return sendBytes(res, 206, mime, buf.subarray(range.start, range.end + 1), {
+            'accept-ranges': 'bytes',
+            'content-range': `bytes ${range.start}-${range.end}/${buf.length}`,
+          });
+        }
+        return sendBytes(res, 200, mime, buf, { 'accept-ranges': 'bytes' });
       }
 
       // Remote screenshot

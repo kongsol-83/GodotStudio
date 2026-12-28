@@ -212,14 +212,286 @@ export function projectHorizontalStereographic(altDeg, azDeg, facingDeg, centerA
   };
 }
 
+export function isPanoramicSky(skyRect) {
+  return Boolean(skyRect) && skyRect.w > 340.0;
+}
+
+export function panoramicFovDeg(widthPx) {
+  const t = clamp((widthPx - 340.0) / (1612.0 - 340.0), 0, 1);
+  return 114.0 + 146.0 * Math.pow(t, 0.72);
+}
+
+// WorldPanorama.compute_layout() 1:1 포팅 (우측 홈 고정 + 왼쪽 해금 구역 순차 전개 + 최대 1칸 COMING SOON)
+export function computePanoramaLayout(viewW, currentZoneId, zones, unlockedCount = 8, bayW = 180, scrollX = 0) {
+  const bw = Math.max(80, Number(bayW) || 180);
+  const w = Math.max(1, Number(viewW) || bw);
+  const ordered = [...(zones || [])].sort((a, b) => Number(a.order ?? 0) - Number(b.order ?? 0));
+  const activeZone = currentZoneId || ordered[0]?.id || 'alley';
+  const count = clamp(Math.round(Number(unlockedCount) || ordered.length || 1), 1, Math.max(1, ordered.length));
+
+  const openedIds = [];
+  for (let i = 0; i < ordered.length && openedIds.length < count; i++) {
+    openedIds.push(ordered[i].id);
+  }
+  if (activeZone && !openedIds.includes(activeZone)) {
+    openedIds.unshift(activeZone);
+    if (openedIds.length > count) openedIds.pop();
+  }
+  const others = openedIds.filter((id) => id && id !== activeZone);
+  const nextLocked = ordered.find((z) => !openedIds.includes(z.id))?.id || '';
+
+  const openedTotal = Math.max(1, others.length + 1);
+  const worldW = (openedTotal + 1) * bw;
+  const maxScroll = Math.max(0, worldW - w);
+  const clampedScroll = clamp(Number(scrollX) || 0, 0, maxScroll);
+  const isCompact = w <= bw + 0.5 && clampedScroll <= 0.5;
+  const homeRight = isCompact ? w : w + clampedScroll;
+  const homeLeft = isCompact ? 0 : homeRight - bw;
+  const homeCenterX = isCompact ? w * 0.5 : homeRight - bw * 0.5;
+
+  const bays = [{
+    slot: 0,
+    left: homeLeft,
+    right: homeRight,
+    centerX: homeCenterX,
+    width: homeRight - homeLeft,
+    kind: 'home',
+    zoneId: activeZone,
+    unlocked: true,
+  }];
+
+  let unlockedLeftX = homeLeft;
+  let unlockedVisible = (homeRight > 0.5 && homeLeft < w - 0.5) ? 1 : 0;
+  let lockedVisible = 0;
+
+  if (!isCompact) {
+    let slot = 1;
+    let rightEdge = homeLeft;
+    while (rightEdge > 0.5) {
+      const leftEdge = rightEdge - bw;
+      const otherIdx = slot - 1;
+      const inView = rightEdge > 0.5 && leftEdge < w - 0.5;
+      if (otherIdx < others.length) {
+        const oz = others[otherIdx];
+        bays.push({
+          slot,
+          left: leftEdge,
+          right: rightEdge,
+          centerX: leftEdge + bw * 0.5,
+          width: bw,
+          kind: 'unlocked',
+          zoneId: oz,
+          unlocked: true,
+        });
+        unlockedLeftX = Math.min(unlockedLeftX, leftEdge);
+        if (inView) unlockedVisible++;
+      } else if (otherIdx === others.length) {
+        bays.push({
+          slot,
+          left: leftEdge,
+          right: rightEdge,
+          centerX: leftEdge + bw * 0.5,
+          width: bw,
+          kind: nextLocked ? 'locked_next' : 'coming_soon',
+          zoneId: nextLocked,
+          unlocked: false,
+        });
+        if (inView) lockedVisible++;
+      } else {
+        bays.push({
+          slot,
+          left: leftEdge,
+          right: rightEdge,
+          centerX: leftEdge + bw * 0.5,
+          width: bw,
+          kind: 'coming_soon',
+          zoneId: '',
+          unlocked: false,
+        });
+        if (inView) lockedVisible++;
+      }
+      rightEdge = leftEdge;
+      slot++;
+    }
+  }
+
+  return {
+    viewWidth: w,
+    bayWidth: bw,
+    worldWidth: worldW,
+    scrollX: clampedScroll,
+    maxScroll,
+    isCompact,
+    homeLeft,
+    homeRight,
+    homeCenterX,
+    unlockedLeftX: Math.max(0, unlockedLeftX),
+    openedTotal,
+    unlockedVisible,
+    lockedVisible,
+    nextLocked,
+    bays,
+  };
+}
+
+export function catenaryPoints(ax, ay, bx, by, sag, steps = 14) {
+  const n = Math.max(4, steps);
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    const x = lerp(ax, bx, t);
+    const y = lerp(ay, by, t) + 4.0 * sag * t * (1.0 - t);
+    out.push({ x: Math.round(x), y: Math.round(y) });
+  }
+  out[0] = { x: Math.round(ax), y: Math.round(ay) };
+  out[n] = { x: Math.round(bx), y: Math.round(by) };
+  return out;
+}
+
+export function sampleCatenary(ax, ay, bx, by, sag, t) {
+  const u = clamp(t, 0, 1);
+  return {
+    x: Math.round(lerp(ax, bx, u)),
+    y: Math.round(lerp(ay, by, u) + 4.0 * sag * u * (1.0 - u)),
+  };
+}
+
 export function projectVisibleConstellations(constellations, skyRect, latDeg, lonDeg, unixUtc, facingDeg, parallaxShift = { x: 0, y: 0 }) {
   const out = [];
   if (!Array.isArray(constellations) || skyRect.w < 60 || skyRect.h < 50) return out;
   const lst = localSiderealDeg(unixUtc, lonDeg);
+  const camCenterX = skyRect.x + skyRect.w * 0.5;
+
+  // 와이드 파노라마(>340px, 최대 1620px): RealConstellations.project_visible() 260° 광시야 접평면 투영 1:1 재현
+  if (isPanoramicSky(skyRect)) {
+    const panFov = panoramicFovDeg(skyRect.w);
+    const halfPan = panFov * 0.5;
+    const horizPxPerDeg = (skyRect.w * 0.96) / panFov;
+    const localScale = clamp(Math.min(horizPxPerDeg * 0.74, skyRect.h / 92.0), 2.15, 3.6);
+    const fRad = facingDeg * DEG2RAD;
+    const tiltRad = 24.0 * DEG2RAD;
+    const fwdHx = Math.sin(fRad);
+    const fwdHy = Math.cos(fRad);
+    const rightTx = Math.cos(fRad);
+    const rightTy = -Math.sin(fRad);
+    const cosT = Math.cos(tiltRad);
+    const sinT = Math.sin(tiltRad);
+    let fwdTx = fwdHx * cosT;
+    let fwdTy = fwdHy * cosT;
+    let fwdTz = sinT;
+    const fLen = Math.hypot(fwdTx, fwdTy, fwdTz) || 1;
+    fwdTx /= fLen; fwdTy /= fLen; fwdTz /= fLen;
+    let upTx = -fwdHx * sinT;
+    let upTy = -fwdHy * sinT;
+    let upTz = cosT;
+    const uLen = Math.hypot(upTx, upTy, upTz) || 1;
+    upTx /= uLen; upTy /= uLen; upTz /= uLen;
+
+    let yHigh = skyRect.y + 24.0;
+    let yLow = Math.min(skyRect.y + skyRect.h - 30.0, skyRect.y + Math.max(138.0, skyRect.h * 0.58));
+    if (yHigh >= yLow) {
+      yHigh = skyRect.y + skyRect.h * 0.22;
+      yLow = skyRect.y + skyRect.h - skyRect.h * 0.24;
+    }
+
+    for (const entry of constellations) {
+      const stars = entry.stars ?? [];
+      const vList = [];
+      let cxv = 0; let cyv = 0; let czv = 0;
+      let altSum = 0;
+      let valid = true;
+      for (const st of stars) {
+        const h = equatorialToHorizontal(st.ra, st.dec, latDeg, lst);
+        if (h.altDeg < MIN_ALT_DEG - 6.0) {
+          valid = false;
+          break;
+        }
+        const altR = h.altDeg * DEG2RAD;
+        const azR = h.azDeg * DEG2RAD;
+        const sv = {
+          x: Math.cos(altR) * Math.sin(azR),
+          y: Math.cos(altR) * Math.cos(azR),
+          z: Math.sin(altR),
+        };
+        cxv += sv.x; cyv += sv.y; czv += sv.z;
+        altSum += h.altDeg;
+        vList.push(sv);
+      }
+      const cLen2 = cxv * cxv + cyv * cyv + czv * czv;
+      if (!valid || cLen2 < 0.0001) continue;
+      const cLen = Math.sqrt(cLen2);
+      const cvx = cxv / cLen; const cvy = cyv / cLen; const cvz = czv / cLen;
+      const panAz = Math.atan2(cvx * rightTx + cvy * rightTy, cvx * fwdTx + cvy * fwdTy + cvz * fwdTz) * RAD2DEG;
+      if (Math.abs(panAz) > halfPan + 14.0) continue;
+      const elevT = Math.asin(clamp(cvx * upTx + cvy * upTy + cvz * upTz, -1, 1)) * RAD2DEG;
+      const anchorX = camCenterX + panAz * horizPxPerDeg;
+      const altFrac = clamp((elevT + 16.0) / 90.0, 0, 1);
+      const anchorY = lerp(yLow, yHigh, altFrac);
+
+      // right_c = c_vec x up_t
+      let rcx = cvy * upTz - cvz * upTy;
+      let rcy = cvz * upTx - cvx * upTz;
+      let rcz = cvx * upTy - cvy * upTx;
+      const rcLen2 = rcx * rcx + rcy * rcy + rcz * rcz;
+      if (rcLen2 < 0.0001) {
+        rcx = rightTx; rcy = rightTy; rcz = 0;
+      } else {
+        const rcLen = Math.sqrt(rcLen2);
+        rcx /= rcLen; rcy /= rcLen; rcz /= rcLen;
+      }
+      // up_c = right_c x c_vec
+      let ucx = rcy * cvz - rcz * cvy;
+      let ucy = rcz * cvx - rcx * cvz;
+      let ucz = rcx * cvy - rcy * cvx;
+      const ucLen = Math.hypot(ucx, ucy, ucz) || 1;
+      ucx /= ucLen; ucy /= ucLen; ucz /= ucLen;
+
+      const pts = [];
+      const mags = [];
+      const tints = [];
+      let inView = 0;
+      for (let si = 0; si < stars.length; si++) {
+        const st = stars[si];
+        const sv = vList[si];
+        const cz = sv.x * cvx + sv.y * cvy + sv.z * cvz;
+        if (cz <= CAMERA_MIN_DOT) {
+          valid = false;
+          break;
+        }
+        const stereo = 2.0 / (1.0 + cz);
+        const sxDeg = (sv.x * rcx + sv.y * rcy + sv.z * rcz) * stereo * RAD2DEG;
+        const syDeg = (sv.x * ucx + sv.y * ucy + sv.z * ucz) * stereo * RAD2DEG;
+        const pt = {
+          x: Math.round(anchorX + sxDeg * localScale + parallaxShift.x),
+          y: Math.round(anchorY - syDeg * localScale + parallaxShift.y),
+        };
+        pts.push(pt);
+        mags.push(st.mag);
+        tints.push(STAR_TINT_HEX[st.tint] || STAR_TINT_HEX.white);
+        if (pt.x >= skyRect.x - 4 && pt.x <= skyRect.x + skyRect.w + 4 && pt.y >= skyRect.y - 4 && pt.y <= skyRect.y + skyRect.h + 4) {
+          inView++;
+        }
+      }
+      if (!valid || inView < Math.max(2, Math.ceil(stars.length * 0.5))) continue;
+      let cx = 0; let cy = 0;
+      for (const p of pts) { cx += p.x; cy += p.y; }
+      out.push({
+        id: entry.id,
+        name: entry.name || entry.id,
+        points: pts,
+        mags,
+        tints,
+        edges: entry.edges ?? [],
+        center: { x: Math.round(cx / pts.length), y: Math.round(cy / pts.length) },
+        meanAlt: altSum / stars.length,
+      });
+    }
+    return out;
+  }
+
   const pxPerDeg = clamp(Math.min(skyRect.w / 84.0, skyRect.h / 80.0), 1.85, 3.4);
   const halfFovX = (skyRect.w / pxPerDeg) * 0.5 + 18.0;
   const halfFovY = (skyRect.h / pxPerDeg) * 0.5 + 18.0;
-  const camCenterX = skyRect.x + skyRect.w * 0.5;
   const camCenterY = skyRect.y + Math.min(skyRect.h * 0.5, 44.0 * pxPerDeg + 6.0);
 
   for (const entry of constellations) {
@@ -326,8 +598,8 @@ function pointToSegmentDist(px, py, ax, ay, bx, by) {
   return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
 }
 
-// stage.gd _layout() 1:1 재현
-export function computeStageLayout(viewW, viewH, vp) {
+// stage.gd _layout() 1:1 재현 (우측 홈 고정 파노라마 지원)
+export function computeStageLayout(viewW, viewH, vp, panorama = null) {
   const groundH = vp.groundHeight ?? 24;
   const poleH = vp.poleHeight ?? 350;
   const poleW = vp.poleWidth ?? 12;
@@ -341,9 +613,12 @@ export function computeStageLayout(viewW, viewH, vp) {
   const roofH = vp.roofHeight ?? 75;
   const coverY = vp.topbarHeight ?? 14;
 
+  const isWide = Boolean(panorama && !panorama.isCompact);
   const groundTop = viewH - groundH;
   const poleTop = groundTop - poleH;
-  const middle = viewW * 0.5;
+  const middle = isWide ? panorama.homeCenterX : viewW * 0.5;
+  const homeRight = isWide ? panorama.homeRight : viewW;
+  const homeLeft = isWide ? panorama.homeLeft : 0;
   const roofTop = groundTop - roofH;
   const poleRect = {
     x: Math.round(middle - poleW * 0.5),
@@ -364,7 +639,7 @@ export function computeStageLayout(viewW, viewH, vp) {
     h: catSize,
   };
   let helperLeft = catLeft + catSize + helperGap;
-  if (helperLeft + helperSize > viewW) {
+  if (helperLeft + helperSize > homeRight) {
     helperLeft = Math.round(middle - poleW * 0.5 - catGap - helperSize);
   }
   const helperPos = {
@@ -377,7 +652,9 @@ export function computeStageLayout(viewW, viewH, vp) {
     y: Math.floor(coverY + Math.max(26, moonR + 19)),
   };
   const skyTopY = coverY + 8;
-  const skyBotY = roofTop > skyTopY + 64 ? roofTop - 42 : (clearTop > skyTopY + 40 ? clearTop : viewH * 0.65);
+  const skyBotY = roofTop > skyTopY + 64
+    ? (viewW > 340 ? roofTop - 10 : roofTop - 42)
+    : (clearTop > skyTopY + 40 ? clearTop : viewH * 0.65);
   const constellationRect = {
     x: 4,
     y: skyTopY,
@@ -391,11 +668,16 @@ export function computeStageLayout(viewW, viewH, vp) {
     groundTop,
     groundH,
     poleTop,
+    poleH,
+    poleTopRise,
     poleRect,
     roofTop,
     roofH,
     horizonY: roofTop,
     clearTop,
+    homeLeft,
+    homeRight,
+    homeCenterX: middle,
     nestPos,
     nestW,
     nestH,
@@ -571,8 +853,9 @@ export class StageCompositor {
     return this[prop];
   }
 
-  _renderSkyBuffer(stageCfg, zone, layout, params) {
+  _renderSkyBuffer(stageCfg, zone, layout, params, panorama = null) {
     const { viewW, viewH, horizonY, clearTop, groundTop, coverY, moonBase } = layout;
+    const isWide = Boolean(panorama && !panorama.isCompact);
     const skyCanvas = this._ensureCanvas('_skyCanvas', viewW, viewH);
     const sky = stageCfg.sky;
     const mixed = mixSkyHours(stageCfg.skyHours, params.hour, stageCfg.viewport.skyFallbackColor);
@@ -589,14 +872,16 @@ export class StageCompositor {
     const hazeCol = rgb01Lerp(mixed.bottom, hazeBase, 0.35 + starsRate * 0.55);
     const hazeStr = blackout > 0.5 ? 0.0 : (sky.horizonHaze ?? 0.55);
     const ditherStr = params.ditherStrength ?? sky.ditherStrength ?? 0.9;
-    const animStep = Math.floor(params.animTime * 6) / 6; // 6Hz 캐시 양자화로 은하수/구름/별 반짝임을 부드럽고 가볍게
+    const animHz = viewW > 540 ? 2 : 6;
+    const animStep = Math.floor(params.animTime * animHz) / animHz; // 와이드 1620px는 2Hz, 컴팩트는 6Hz 캐시 양자화
     const pxIntX = Math.round(params.parallax.x);
     const pxIntY = Math.round(params.parallax.y);
+    const cxAnchor = isWide ? Math.round(layout.homeCenterX) : Math.round(viewW * 0.5);
 
     const cacheKey = [
       viewW, viewH, Math.round(params.hour * 100), zone.id, params.weather, params.skyEvent,
       Math.round(moonCycle * 200), Math.round(ditherStr * 100), params.layers.skyShader ? 1 : 0,
-      pxIntX, pxIntY, animStep.toFixed(2),
+      pxIntX, pxIntY, cxAnchor, animStep.toFixed(2),
     ].join('|');
 
     if (this._skyKey === cacheKey) {
@@ -665,7 +950,10 @@ export class StageCompositor {
 
     const auTop = coverY + 4;
     const auSpan = Math.max(46, Math.min(145, clearTop - auTop + 38));
-    const halfW = viewW * 0.5;
+    const coarseFbm = viewW > 540;
+    let cachedRawM = 0;
+    let cachedAccM = 0;
+    let cachedCN = 0;
 
     for (let py = 0; py < viewH; py++) {
       const alt = groundTop - py;
@@ -684,7 +972,7 @@ export class StageCompositor {
       const hzRaw = (py > hor ? 1.0 : (1 - hzDist) * (1 - hzDist)) * hazeStr * 0.52;
 
       for (let px = 0; px < viewW; px++) {
-        const cx = px - halfW;
+        const cx = px - cxAnchor;
         let r, g, b;
 
         // 1. 기본 그라데이션 + 성층권
@@ -720,31 +1008,44 @@ export class StageCompositor {
           const bandEnv = Math.exp(-bandDist * bandDist * 1.35);
 
           if (bandEnv > 0.025) {
-            const nu = rotX * 0.015 + animStep * milkyDrift;
-            const nv = rotY * 0.015 - animStep * milkyDrift * 0.45;
-            const warp = fbm3(nu * 0.85 + 4.2, nv * 0.85 + 1.7) * 1.25;
-            const nCloud = fbm5(nu + warp, nv - warp * 0.65);
-            const dust = fbm5(nu * 1.85 + 19.4, nv * 1.85 + 7.2);
-            const dustLane = smoothstep(0.48, 0.76, dust) * Math.exp(-bandDist * bandDist * 5.2);
-            const rawM = clamp(smoothstep(0.24, 0.76, nCloud) * bandEnv - dustLane * 0.36, 0, 1);
+            let rawM;
+            let accM;
+            if (!coarseFbm || (px & 1) === 0) {
+              const nu = rotX * 0.015 + animStep * milkyDrift;
+              const nv = rotY * 0.015 - animStep * milkyDrift * 0.45;
+              const warp = fbm3(nu * 0.85 + 4.2, nv * 0.85 + 1.7) * 1.25;
+              const nCloud = fbm5(nu + warp, nv - warp * 0.65);
+              const dust = fbm5(nu * 1.85 + 19.4, nv * 1.85 + 7.2);
+              const dustLane = smoothstep(0.48, 0.76, dust) * Math.exp(-bandDist * bandDist * 5.2);
+              rawM = clamp(smoothstep(0.24, 0.76, nCloud) * bandEnv - dustLane * 0.36, 0, 1);
+              accM = rawM > 0.004 ? smoothstep(0.48, 0.86, fbm3(nu * 1.35 + 8.1, nv * 1.35 + 3.3)) : 0;
+              cachedRawM = rawM;
+              cachedAccM = accM;
+            } else {
+              rawM = cachedRawM;
+              accM = cachedAccM;
+            }
 
             if (rawM > 0.004) {
               const midM = smoothstep(0.18, 0.72, rawM);
               const coreM = smoothstep(0.38, 0.84, rawM);
-              const accM = smoothstep(0.48, 0.86, fbm3(nu * 1.35 + 8.1, nv * 1.35 + 3.3)) * midM;
+              const effAcc = accM * midM;
               const moonClear = lerp(1.0, smoothstep(moonR * 1.1, moonR * 3.8, distMoon), moonVis);
               const effM = rawM * milkyInt * nightVis * skyMask * darkSkyBonus * weatherClear * moonClear;
 
               const qO = ditherQuant(clamp(effM * 1.25, 0, 1), 5, px, py, ditherStr);
               const qM = ditherQuant(clamp(midM * effM * 1.15, 0, 1), 5, px, py, ditherStr);
               const qC = ditherQuant(clamp(coreM * effM * 1.1, 0, 1), 4, px, py, ditherStr);
-              const qA = ditherQuant(clamp(accM * effM * 0.9, 0, 1), 4, px, py, ditherStr);
+              const qA = ditherQuant(clamp(effAcc * effM * 0.9, 0, 1), 4, px, py, ditherStr);
 
               r += milkyOuter[0] * qO * 0.56 + midViolet[0] * qM * 0.42 + milkyCore[0] * qC * 0.48 + milkyAcc[0] * qA * 0.28;
               g += milkyOuter[1] * qO * 0.56 + midViolet[1] * qM * 0.42 + milkyCore[1] * qC * 0.48 + milkyAcc[1] * qA * 0.28;
               b += milkyOuter[2] * qO * 0.56 + midViolet[2] * qM * 0.42 + milkyCore[2] * qC * 0.48 + milkyAcc[2] * qA * 0.28;
               milkyDensity = clamp(rawM * nightVis * weatherClear * moonClear, 0, 1);
             }
+          } else {
+            cachedRawM = 0;
+            cachedAccM = 0;
           }
         }
 
@@ -825,8 +1126,10 @@ export class StageCompositor {
 
         // 6. 고층 야간 구름
         if (cloudStr > 0.01 && coverMask > 0.5 && py < hor && cBand > 0.01) {
-          const cN = fbm3((cx + pOffCloudX) * 0.015 + animStep * 0.014, (alt - pOffCloudY) * 0.042);
-          const cDens = smoothstep(0.54 - rainDim * 0.14, 0.8 - rainDim * 0.08, cN) * cBand * cloudStr;
+          if (!coarseFbm || (px & 1) === 0) {
+            cachedCN = fbm3((cx + pOffCloudX) * 0.015 + animStep * 0.014, (alt - pOffCloudY) * 0.042);
+          }
+          const cDens = smoothstep(0.54 - rainDim * 0.14, 0.8 - rainDim * 0.08, cachedCN) * cBand * cloudStr;
           if (cDens > 0.01) {
             const qCl = ditherQuant(clamp(cDens, 0, 1), 3, px, py, ditherStr);
             const nearMoon = Math.exp(-distMoon / Math.max(18, moonR * 4.5)) * moonVis * lerp(0.25, 1.0, moonIllum);
@@ -917,7 +1220,7 @@ export class StageCompositor {
     for (const [dx, dy] of pts) ctx.fillRect(mx + dx, my + dy, 1, 1);
   }
 
-  _drawConstellations(ctx, stageCfg, layout, skyMeta, params) {
+  _drawConstellations(ctx, stageCfg, layout, skyMeta, params, panorama = null) {
     const city = stageCfg.cities.find((c) => c.id === params.cityId) ?? stageCfg.cities[0];
     if (!city) {
       this._lastConstellations = [];
@@ -925,13 +1228,17 @@ export class StageCompositor {
       return;
     }
     const unixUtc = computeUnixForDateAndHour(params.year, params.month, params.day, params.hour, city.tzMin);
+    const scrollAzShift = (panorama && panorama.scrollX > 0.5)
+      ? -(panorama.scrollX * (360.0 / (panorama.bayWidth * 10.0)))
+      : 0;
+    const effectiveFacingDeg = ((params.facingDeg + scrollAzShift) % 360 + 360) % 360;
     const projected = projectVisibleConstellations(
       stageCfg.constellations,
       layout.constellationRect,
       city.lat,
       city.lon,
       unixUtc,
-      params.facingDeg,
+      effectiveFacingDeg,
       { x: 0, y: 0 },
     );
     this._lastConstellations = projected;
@@ -1146,7 +1453,7 @@ export class StageCompositor {
     }
   }
 
-  _drawParallaxSkylines(ctx, stageCfg, zone, layout, skyMeta, params) {
+  _drawParallaxSkylines(ctx, stageCfg, zone, layout, skyMeta, params, panorama = null) {
     const baseY = Math.floor(layout.horizonY);
     const skirtBot = layout.groundTop > baseY ? Math.floor(layout.groundTop) : layout.viewH;
     const skirtH = Math.max(2, skirtBot - baseY);
@@ -1156,9 +1463,19 @@ export class StageCompositor {
     const zSeed = zoneStringSeed(zone.id, 23);
     const blinkOn = (Math.floor(params.animTime * 1.4) % 2) === 0;
     const w = layout.viewW;
+    const isWide = Boolean(panorama && !panorama.isCompact);
+    const cityClipL = isWide ? Math.max(0, Math.floor(panorama.unlockedLeftX)) : 0;
+    if (cityClipL >= w) return;
+    ctx.save();
+    if (cityClipL > 0) {
+      ctx.beginPath();
+      ctx.rect(cityClipL, 0, w - cityClipL, layout.viewH);
+      ctx.clip();
+    }
+    const scrollOff = isWide ? panorama.scrollX : 0;
 
     // Layer 1: 최원경 메가-타워 (0.28)
-    const shift1 = Math.round(params.parallax.x * LAYER1_PARALLAX);
+    const shift1 = Math.round(params.parallax.x * LAYER1_PARALLAX + scrollOff * LAYER1_PARALLAX);
     const farBase = rgb01Lerp(hexToRgb01('#161533'), hazeCol, 0.55);
     const farCol = rgbCss(farBase, 0.84);
     const farTop = rgbCss(lighten01(farBase, 0.08), 0.45);
@@ -1206,7 +1523,7 @@ export class StageCompositor {
     }
 
     // Layer 2: 중원경 네온 스카이라인 (0.56)
-    const shift2 = Math.round(params.parallax.x * LAYER2_PARALLAX);
+    const shift2 = Math.round(params.parallax.x * LAYER2_PARALLAX + scrollOff * LAYER2_PARALLAX);
     const midBase = rgb01Lerp(hexToRgb01('#161530'), hazeCol, 0.26);
     const midCol = rgbCss(midBase, 0.94);
     const rimAlpha = skyMeta.moonVis > 0.5 ? (0.14 + 0.22 * skyMeta.moonIllum) * skyMeta.mixed.stars : 0;
@@ -1286,6 +1603,7 @@ export class StageCompositor {
       ctx.fillStyle = rgbCss(hazeCol, 0.14 * hazeMult);
       ctx.fillRect(0, baseY - 10, w, 12 + skirtH);
     }
+    ctx.restore();
   }
 
   _drawProceduralRoofsRange(ctx, seedVal, heightScale, baseRgb, fromX, toX, layout, drawAntennas, shiftX, blackout, blinkPhase) {
@@ -1363,100 +1681,701 @@ export class StageCompositor {
     }
   }
 
-  _drawRoofsAndGlows(ctx, stageCfg, zone, layout, skyMeta, params, imgs) {
+  _drawZoneGlows(ctx, stageCfg, bayZone, left, top, blackout, animTime) {
+    if (blackout || !bayZone?.glows?.length) return;
+    const glowStrength = stageCfg.sky.glowStrength ?? 0.3;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    bayZone.glows.forEach((g, idx) => {
+      const phase = fposmod(idx * 0.37 + 0.13, 1.0) * 31.4159;
+      const breathe = 1.0 - 0.14 * (0.5 + 0.5 * Math.sin(animTime * 2.6 + phase));
+      const cx = left + g.x;
+      const cy = top + g.y;
+      const r = g.radius * 1.45;
+      const rgb = hexToRgb01(g.color);
+      const alpha = clamp(glowStrength * 1.15 * breathe, 0, 0.9);
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+      grad.addColorStop(0, rgbCss(rgb, alpha));
+      grad.addColorStop(0.45, rgbCss(rgb, alpha * 0.42));
+      grad.addColorStop(1, rgbCss(rgb, 0));
+      ctx.fillStyle = grad;
+      ctx.fillRect(Math.floor(cx - r), Math.floor(cy - r), Math.ceil(r * 2), Math.ceil(r * 2));
+    });
+    ctx.restore();
+  }
+
+  _drawRoofsAndGlows(ctx, stageCfg, zone, layout, skyMeta, params, imgs, panorama = null) {
     const blackout = skyMeta.blackout > 0.5;
     const tint = hexToRgb01(zone.roofColor || '#1f2536');
     const zSeed = zoneStringSeed(zone.id, 17);
     const blinkPhase = Math.floor(params.animTime / 0.45) % 8;
     const shiftX = Math.round(clamp(params.parallax.x * FAR_ROOF_PARALLAX, -SKY_PARALLAX_OVERSCAN, SKY_PARALLAX_OVERSCAN));
+    const isWide = Boolean(panorama && !panorama.isCompact && panorama.bays?.length > 1);
 
-    if (params.layers.skylines) {
-      this._drawProceduralRoofsRange(ctx, zSeed, 0.85, darken01(tint, 0.18), -SKY_PARALLAX_OVERSCAN, layout.viewW + SKY_PARALLAX_OVERSCAN, layout, true, shiftX, blackout, blinkPhase);
+    if (!isWide) {
+      if (params.layers.skylines) {
+        this._drawProceduralRoofsRange(ctx, zSeed, 0.85, darken01(tint, 0.18), -SKY_PARALLAX_OVERSCAN, layout.viewW + SKY_PARALLAX_OVERSCAN, layout, true, shiftX, blackout, blinkPhase);
+      }
+
+      const backImg = imgs.roofBack;
+      if (params.layers.roofBack) {
+        if (backImg) {
+          const left = Math.floor((layout.viewW - backImg.width) * 0.5);
+          const top = layout.groundTop - backImg.height;
+          ctx.drawImage(backImg, left, top);
+          this._drawZoneGlows(ctx, stageCfg, zone, left, top, blackout, params.animTime);
+        } else {
+          this._drawProceduralRoofsRange(ctx, zSeed + 101, 0.62, tint, 0, layout.viewW, layout, false, 0, blackout, blinkPhase);
+        }
+      }
+
+      if (!blackout && params.layers.roofBack && params.layers.roofFront) {
+        const hazeMult = stageCfg.sky.horizonHaze ?? 0.55;
+        if (hazeMult > 0.01) {
+          const hCol = lighten01(tint, 0.18);
+          const bandH = Math.min(26, layout.roofH * 0.42);
+          const baseY = layout.groundTop - bandH;
+          ctx.fillStyle = rgbCss(hCol, 0.07 * hazeMult);
+          ctx.fillRect(0, Math.floor(baseY), layout.viewW, Math.floor(bandH * 0.45));
+          ctx.fillStyle = rgbCss(hCol, 0.13 * hazeMult);
+          ctx.fillRect(0, Math.floor(baseY + Math.floor(bandH * 0.45)), layout.viewW, Math.ceil(bandH * 0.55));
+        }
+      }
+
+      if (params.layers.roofFront) {
+        if (imgs.roofFront) {
+          const leftF = Math.floor((layout.viewW - imgs.roofFront.width) * 0.5);
+          ctx.drawImage(imgs.roofFront, leftF, layout.groundTop - imgs.roofFront.height);
+          if (layout.viewW > imgs.roofFront.width) {
+            if (leftF > 0) this._drawProceduralRoofsRange(ctx, zSeed + 211, 0.62, lighten01(tint, 0.06), 0, leftF, layout, false, 0, blackout, blinkPhase);
+            const rightF = leftF + imgs.roofFront.width;
+            if (rightF < layout.viewW) this._drawProceduralRoofsRange(ctx, zSeed + 264, 0.62, lighten01(tint, 0.06), rightF, layout.viewW, layout, false, 0, blackout, blinkPhase);
+          }
+        } else if (backImg && layout.viewW > backImg.width) {
+          const cL = Math.floor((layout.viewW - backImg.width) * 0.5);
+          const cR = cL + backImg.width;
+          if (cL > 0) this._drawProceduralRoofsRange(ctx, zSeed + 211, 0.62, lighten01(tint, 0.06), 0, cL, layout, false, 0, blackout, blinkPhase);
+          if (cR < layout.viewW) this._drawProceduralRoofsRange(ctx, zSeed + 264, 0.62, lighten01(tint, 0.06), cR, layout.viewW, layout, false, 0, blackout, blinkPhase);
+        }
+      }
+      return;
     }
 
-    const backImg = imgs.roofBack;
-    if (params.layers.roofBack) {
-      if (backImg) {
-        const left = Math.floor((layout.viewW - backImg.width) * 0.5);
-        const top = layout.groundTop - backImg.height;
-        ctx.drawImage(backImg, left, top);
+    // 와이드 파노라마 다중 베이 지붕 합성 (우측 홈 + 좌측 해금 구역 순차 전개 + 미해금 평탄화 프론티어)
+    const cityClipL = Math.max(0, Math.floor(panorama.unlockedLeftX));
+    if (params.layers.skylines && cityClipL < layout.viewW) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(cityClipL, 0, layout.viewW - cityClipL, layout.viewH);
+      ctx.clip();
+      this._drawProceduralRoofsRange(ctx, zSeed, 0.85, darken01(tint, 0.18), cityClipL - SKY_PARALLAX_OVERSCAN, layout.viewW + SKY_PARALLAX_OVERSCAN, layout, true, shiftX, blackout, blinkPhase);
+      ctx.restore();
+    }
 
-        // RoofGlow (glows.csv + neon_glow.gdshader 1:1 재현)
-        if (!blackout && zone.glows?.length) {
-          const glowStrength = stageCfg.sky.glowStrength ?? 0.3;
-          ctx.save();
-          ctx.globalCompositeOperation = 'lighter';
-          zone.glows.forEach((g, idx) => {
-            const phase = fposmod(idx * 0.37 + 0.13, 1.0) * 31.4159;
-            const breathe = 1.0 - 0.14 * (0.5 + 0.5 * Math.sin(params.animTime * 2.6 + phase));
-            const cx = left + g.x;
-            const cy = top + g.y;
-            const r = g.radius * 1.45;
-            const rgb = hexToRgb01(g.color);
-            const alpha = clamp(glowStrength * 1.15 * breathe, 0, 0.9);
-            const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-            grad.addColorStop(0, rgbCss(rgb, alpha));
-            grad.addColorStop(0.45, rgbCss(rgb, alpha * 0.42));
-            grad.addColorStop(1, rgbCss(rgb, 0));
-            ctx.fillStyle = grad;
-            ctx.fillRect(Math.floor(cx - r), Math.floor(cy - r), Math.ceil(r * 2), Math.ceil(r * 2));
-          });
-          ctx.restore();
+    const zoneMap = new Map(stageCfg.zones.map((z) => [z.id, z]));
+    if (params.layers.roofBack) {
+      for (const bay of panorama.bays) {
+        if (bay.right <= 0 || bay.left >= layout.viewW) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(Math.max(0, Math.floor(bay.left)), 0, Math.min(layout.viewW, Math.ceil(bay.right)) - Math.max(0, Math.floor(bay.left)), layout.groundTop);
+        ctx.clip();
+        if (bay.unlocked) {
+          const bayZone = zoneMap.get(bay.zoneId) ?? zone;
+          const bImg = imgs.roofBacks?.[bay.zoneId] ?? (bay.zoneId === zone.id ? imgs.roofBack : null);
+          if (bImg) {
+            const left = Math.floor(bay.centerX - bImg.width * 0.5);
+            const top = layout.groundTop - bImg.height;
+            ctx.drawImage(bImg, left, top);
+            this._drawZoneGlows(ctx, stageCfg, bayZone, left, top, blackout, params.animTime);
+          } else {
+            const bTint = hexToRgb01(bayZone.roofColor || '#1f2536');
+            this._drawProceduralRoofsRange(ctx, zoneStringSeed(bayZone.id, 17) + 101, 0.62, bTint, bay.left, bay.right, layout, false, 0, blackout, blinkPhase);
+          }
+        } else if (imgs.frontierBack) {
+          const left = Math.floor(bay.centerX - imgs.frontierBack.width * 0.5);
+          ctx.drawImage(imgs.frontierBack, left, layout.groundTop - imgs.frontierBack.height);
         }
-      } else {
-        this._drawProceduralRoofsRange(ctx, zSeed + 101, 0.62, tint, 0, layout.viewW, layout, false, 0, blackout, blinkPhase);
+        ctx.restore();
       }
     }
 
-    // 앞뒤 지붕 간 대기 안개 띠
-    if (!blackout && params.layers.roofBack && params.layers.roofFront) {
+    if (!blackout && params.layers.roofBack && params.layers.roofFront && cityClipL < layout.viewW) {
       const hazeMult = stageCfg.sky.horizonHaze ?? 0.55;
       if (hazeMult > 0.01) {
         const hCol = lighten01(tint, 0.18);
         const bandH = Math.min(26, layout.roofH * 0.42);
         const baseY = layout.groundTop - bandH;
         ctx.fillStyle = rgbCss(hCol, 0.07 * hazeMult);
-        ctx.fillRect(0, Math.floor(baseY), layout.viewW, Math.floor(bandH * 0.45));
+        ctx.fillRect(cityClipL, Math.floor(baseY), layout.viewW - cityClipL, Math.floor(bandH * 0.45));
         ctx.fillStyle = rgbCss(hCol, 0.13 * hazeMult);
-        ctx.fillRect(0, Math.floor(baseY + Math.floor(bandH * 0.45)), layout.viewW, Math.ceil(bandH * 0.55));
+        ctx.fillRect(cityClipL, Math.floor(baseY + Math.floor(bandH * 0.45)), layout.viewW - cityClipL, Math.ceil(bandH * 0.55));
       }
     }
 
     if (params.layers.roofFront) {
-      if (imgs.roofFront) {
-        const leftF = Math.floor((layout.viewW - imgs.roofFront.width) * 0.5);
-        ctx.drawImage(imgs.roofFront, leftF, layout.groundTop - imgs.roofFront.height);
-        // 와이드 뷰에서 지붕 좌우 여백 절차적 확장
-        if (layout.viewW > imgs.roofFront.width) {
-          if (leftF > 0) this._drawProceduralRoofsRange(ctx, zSeed + 211, 0.62, lighten01(tint, 0.06), 0, leftF, layout, false, 0, blackout, blinkPhase);
-          const rightF = leftF + imgs.roofFront.width;
-          if (rightF < layout.viewW) this._drawProceduralRoofsRange(ctx, zSeed + 264, 0.62, lighten01(tint, 0.06), rightF, layout.viewW, layout, false, 0, blackout, blinkPhase);
+      for (const bay of panorama.bays) {
+        if (bay.right <= 0 || bay.left >= layout.viewW) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(Math.max(0, Math.floor(bay.left)), 0, Math.min(layout.viewW, Math.ceil(bay.right)) - Math.max(0, Math.floor(bay.left)), layout.groundTop);
+        ctx.clip();
+        if (bay.unlocked) {
+          const fImg = imgs.roofFronts?.[bay.zoneId] ?? (bay.zoneId === zone.id ? imgs.roofFront : null);
+          if (fImg) {
+            const leftF = Math.floor(bay.centerX - fImg.width * 0.5);
+            ctx.drawImage(fImg, leftF, layout.groundTop - fImg.height);
+          }
+        } else if (imgs.frontierFront) {
+          const leftF = Math.floor(bay.centerX - imgs.frontierFront.width * 0.5);
+          ctx.drawImage(imgs.frontierFront, leftF, layout.groundTop - imgs.frontierFront.height);
         }
-      } else if (backImg && layout.viewW > backImg.width) {
-        const cL = Math.floor((layout.viewW - backImg.width) * 0.5);
-        const cR = cL + backImg.width;
-        if (cL > 0) this._drawProceduralRoofsRange(ctx, zSeed + 211, 0.62, lighten01(tint, 0.06), 0, cL, layout, false, 0, blackout, blinkPhase);
-        if (cR < layout.viewW) this._drawProceduralRoofsRange(ctx, zSeed + 264, 0.62, lighten01(tint, 0.06), cR, layout.viewW, layout, false, 0, blackout, blinkPhase);
+        ctx.restore();
       }
     }
   }
 
-  _drawForeground(ctx, stageCfg, layout, params, imgs) {
+  _drawPanoramaGroundDetails(ctx, layout, panorama, blackout, isSnow) {
+    const gTop = layout.groundTop;
+    const h = layout.groundH;
+    const w = layout.viewW;
+    const unlockedLeft = panorama.unlockedLeftX;
+    const clipRect = (x, y, rw, rh, clipL, clipR, col) => {
+      const lx = Math.max(clipL, x);
+      const rx = Math.min(clipR, x + rw);
+      const ty = Math.max(0, y);
+      const by = Math.min(h, y + rh);
+      if (rx > lx && by > ty) {
+        ctx.fillStyle = col;
+        ctx.fillRect(Math.floor(lx), Math.floor(gTop + ty), Math.ceil(rx - lx), Math.ceil(by - ty));
+      }
+    };
+    const CURBS = {
+      alley: ['#634471', '#3a2d55'],
+      bazaar: ['#a75747', '#4c253e'],
+      harbor: ['#0c8a82', '#242251'],
+      neon_row: ['#4e3e72', '#242251'],
+      clocktower: ['#634471', '#3a2d55'],
+      skyline: ['#6772b6', '#3a3874'],
+      subway: ['#87869a', '#3a2d55'],
+      greenhouse: ['#1fb3a8', '#0b666c'],
+    };
+    let neighborZid = 'alley';
+    for (const b of panorama.bays) {
+      if (b.unlocked && Math.abs(b.left - unlockedLeft) <= 1.5) {
+        neighborZid = b.zoneId || 'alley';
+        break;
+      }
+    }
+
+    for (let bi = 0; bi < panorama.bays.length; bi++) {
+      const bay = panorama.bays[bi];
+      if (bay.right <= 0 || bay.left >= w) continue;
+      const clipL = Math.max(0, bay.left);
+      const clipR = Math.min(w, bay.right);
+      if (clipR <= clipL) continue;
+      const spanW = bay.right - bay.left;
+      if (bay.unlocked) {
+        const zid = bay.zoneId || 'alley';
+        if (bi > 0 || zid !== 'alley') {
+          const [rim, body] = CURBS[zid] || CURBS.alley;
+          clipRect(bay.left, 0, spanW, 1, clipL, clipR, rim);
+          clipRect(bay.left, 1, spanW, 4, clipL, clipR, body);
+          clipRect(bay.left, 5, spanW, 1, clipL, clipR, '#0d0c27');
+          if (zid === 'neon_row' && !blackout) {
+            for (let ti = 0; ti < 10; ti += 2) {
+              clipRect(bay.left + ti * 18 + 3, 2, 10, 1, clipL, clipR, ti % 4 === 0 ? 'rgba(245,91,166,0.65)' : 'rgba(71,244,233,0.65)');
+            }
+          } else if (zid === 'subway') {
+            for (let ti = 0; ti < 22; ti++) {
+              clipRect(bay.left + 3 + ti * 8, 2, 5, 1, clipL, clipR, '#c08848');
+            }
+          } else if (zid === 'skyline' && !blackout) {
+            for (let si = 0; si < 6; si++) {
+              clipRect(bay.left + si * 30 + 12, 2, 4, 1, clipL, clipR, si % 2 === 0 ? 'rgba(71,244,233,0.72)' : 'rgba(253,214,54,0.72)');
+            }
+          } else if (zid === 'clocktower') {
+            for (let ci = 0; ci < 12; ci += 2) {
+              clipRect(bay.left + ci * 15 + 6, 2, 2, 2, clipL, clipR, '#c08848');
+            }
+          } else if (zid === 'greenhouse') {
+            for (let mi = 0; mi < 9; mi += 2) {
+              clipRect(bay.left + mi * 20 + 4, 1, 7, 2, clipL, clipR, '#0c8a82');
+            }
+          }
+        }
+        if (bi > 0) {
+          const sx = Math.floor(bay.right);
+          if (sx >= 1 && sx < w - 1) {
+            ctx.fillStyle = '#0d0c27';
+            ctx.fillRect(sx - 1, gTop, 1, h);
+            ctx.fillStyle = 'rgba(78,62,114,0.45)';
+            ctx.fillRect(sx, gTop + 1, 1, Math.max(1, h - 4));
+          }
+        }
+      } else {
+        // 미해금 외곽 비포장 자갈길
+        clipRect(bay.left, 0, spanW, 1, clipL, clipR, '#2c2749');
+        clipRect(bay.left, 1, spanW, Math.max(1, h - 5), clipL, clipR, '#1c1b37');
+        clipRect(bay.left, Math.max(6, h - 4), spanW, 4, clipL, clipR, '#0d0c27');
+        const isEdge = unlockedLeft > 0.5 && Math.abs(bay.right - unlockedLeft) <= 1.5;
+        if (isEdge) {
+          const edgeX = Math.floor(bay.right);
+          const [rim, body] = CURBS[neighborZid] || CURBS.alley;
+          clipRect(edgeX - 9, 0, 9, 1, clipL, clipR, rim);
+          clipRect(edgeX - 7, 1, 7, 4, clipL, clipR, body);
+          clipRect(edgeX - 4, 6, 4, 6, clipL, clipR, '#2c2749');
+          clipRect(edgeX - 1, 0, 1, h, clipL, clipR, '#0d0c27');
+        }
+        const cell = 12;
+        const startC = Math.floor((clipL - layout.homeLeft) / cell);
+        const endC = Math.ceil((clipR - layout.homeLeft) / cell);
+        for (let ci = startC; ci <= endC; ci++) {
+          const h1 = gameHash(ci + 1000, 41);
+          const h2 = gameHash(ci + 1000, 59);
+          const gx = Math.floor(layout.homeLeft + ci * cell + (h1 % cell));
+          if (gx < clipL || gx >= clipR - 2) continue;
+          const gy = 6 + (h2 % 13);
+          const pcol = h1 % 3 === 0 ? '#242251' : (h1 % 3 === 1 ? '#2c2749' : '#3a2d55');
+          clipRect(gx, gy, h2 % 2 === 0 ? 2 : 1, 1, clipL, clipR, pcol);
+          if ((h1 % 3) === 0 && (!isEdge || gx < Math.floor(bay.right) - 14)) {
+            const gcol = isSnow ? '#aefbf3' : (h2 % 2 === 0 ? '#0b666c' : '#0c8a82');
+            clipRect(gx, 0, 1, 2, clipL, clipR, gcol);
+          }
+        }
+      }
+    }
+  }
+
+  _drawWorldInfra(ctx, stageCfg, layout, panorama, skyMeta, params, imgs) {
+    const infraList = stageCfg.worldInfra ?? [];
+    if (!infraList.length || !panorama || panorama.isCompact || panorama.bays.length <= 1) return;
+    const infraByZone = new Map(infraList.map((r) => [r.zoneId, r]));
+    const zoneMap = new Map(stageCfg.zones.map((z) => [z.id, z]));
+    const blackout = skyMeta.blackout > 0.5;
+    const gTop = layout.groundTop;
+    const w = layout.viewW;
+    const animT = params.animTime;
+    const towerVShift = Math.min(0, layout.poleH - 350);
+    const wireSag = stageCfg.panorama?.wireSagPx ?? 16;
+    const wireRows = stageCfg.panorama?.poleTopWireRows ?? [19, 25, 32];
+    const topHalfW = imgs.poleTop ? imgs.poleTop.width * 0.5 : 90;
+    const homeWireX = Math.floor(layout.homeCenterX - topHalfW);
+
+    let prevWires = wireRows.map((ry) => ({
+      x: homeWireX,
+      y: Math.floor(layout.poleTop - layout.poleTopRise + ry),
+    }));
+    let prevUnlocked = true;
+    const wireSpans = [];
+
+    const drawClipped = (x, y, rw, rh, col) => {
+      if (y >= gTop || x + rw <= 0 || x >= w) return;
+      const ch = Math.min(rh, gTop - y);
+      if (ch <= 0) return;
+      ctx.fillStyle = col;
+      ctx.fillRect(Math.floor(x), Math.floor(y), Math.ceil(rw), Math.ceil(ch));
+    };
+
+    const drawPixelArc = (cx, cy, rad, col) => {
+      ctx.fillStyle = col;
+      for (const side of [-1, 1]) {
+        for (let i = 0; i <= 8; i++) {
+          const ang = lerp(-0.68, 0.68, i / 8);
+          const px = Math.floor(cx + side * Math.cos(ang) * rad);
+          const py = Math.floor(cy + Math.sin(ang) * rad);
+          if (px >= 0 && px < w && py >= 0 && py < gTop) ctx.fillRect(px, py, 1, 1);
+        }
+      }
+    };
+
+    const drawSeam = (rightBay, leftBay) => {
+      const seamX = leftBay.right;
+      if (seamX < -24 || seamX > w + 24) return;
+      let chosen = '';
+      for (const pz of ['subway', 'greenhouse', 'harbor']) {
+        if (leftBay.zoneId === pz || rightBay.zoneId === pz) {
+          chosen = infraByZone.get(pz)?.seamAsset || '';
+          break;
+        }
+      }
+      if (!chosen) chosen = infraByZone.get(leftBay.zoneId)?.seamAsset || '';
+      const stex = chosen ? imgs.seams?.[chosen] : null;
+      if (stex) {
+        ctx.drawImage(stex, Math.floor(seamX - stex.width * 0.5), Math.floor(gTop - stex.height));
+      }
+    };
+
+    const pushSpan = (fromList, toList, powered, zid) => {
+      const n = Math.min(fromList.length, toList.length);
+      const strands = [];
+      for (let wi = 0; wi < n; wi++) {
+        const a = fromList[wi];
+        const b = toList[wi];
+        const dx = Math.abs(a.x - b.x);
+        const dy = Math.abs(a.y - b.y);
+        const distRatio = clamp(dx / 140.0, 0.25, 1.35);
+        const strandSag = wireSag * distRatio * (0.85 + wi * 0.22);
+        const pts = catenaryPoints(a.x, a.y, b.x, b.y, strandSag, 14);
+        const gentle = dx >= 60 && (dy / Math.max(1, dx)) <= 0.45;
+        strands.push({ a, b, strandSag, pts, gentle });
+      }
+      wireSpans.push({ powered, zoneId: zid, strands });
+    };
+
+    for (let i = 1; i < panorama.bays.length; i++) {
+      const bay = panorama.bays[i];
+      if (bay.unlocked) {
+        drawSeam(panorama.bays[i - 1], bay);
+        const row = infraByZone.get(bay.zoneId);
+        if (row) {
+          const tex = imgs.infras?.[row.assetId];
+          const texW = tex ? tex.width : 52;
+          const texH = tex ? tex.height : 298;
+          const cx = Math.floor(bay.left + row.offsetX);
+          const topY = Math.floor(gTop - texH - towerVShift);
+          const drawLeft = Math.floor(cx - texW * 0.5);
+          if (tex && drawLeft + texW > 0 && drawLeft < w) {
+            const visH = Math.min(texH, gTop - topY);
+            if (visH > 1) ctx.drawImage(tex, 0, 0, texW, visH, drawLeft, topY, texW, visH);
+          }
+
+          // 구역별 시그니처 구조물 애니메이션 FX (world_infra_layer.gd 1:1)
+          if (!blackout && drawLeft + texW > -20 && drawLeft < w + 20) {
+            const bx = drawLeft + row.beaconX;
+            const by = topY + row.beaconY;
+            switch (row.fxKind) {
+              case 'lamp': {
+                const p = 0.5 + 0.5 * Math.sin(animT * 2.1);
+                drawClipped(bx - 1, by, 3, 2, `rgba(253,228,150,${(0.75 + p * 0.25).toFixed(2)})`);
+                drawClipped(bx - 2, by + 2, 5, 2, `rgba(253,214,54,${(0.34 + p * 0.14).toFixed(2)})`);
+                break;
+              }
+              case 'festoon': {
+                const ph = Math.floor(animT * 2.6) % 2;
+                for (const dx of [-19, 19]) {
+                  const hot = (dx > 0) === (ph === 0);
+                  drawClipped(cx + dx - 1, topY + 31, 3, 4, hot ? 'rgba(245,243,240,0.72)' : 'rgba(253,214,54,0.38)');
+                }
+                for (let bi = 0; bi < 5; bi++) {
+                  const fbx = cx - 14 + bi * 7;
+                  const fby = topY + 25 + (bi === 2 ? 2 : (bi === 1 || bi === 3 ? 1 : 0));
+                  const lit = ((bi + ph) % 2) === 0;
+                  drawClipped(fbx, fby, 2, 2, bi % 2 === 0 ? `rgba(253,214,54,${lit ? 0.85 : 0.25})` : `rgba(245,91,166,${lit ? 0.85 : 0.25})`);
+                }
+                break;
+              }
+              case 'radar_sweep': {
+                const sw = 0.5 + 0.5 * Math.sin(animT * 2.8);
+                const rad = Math.floor(4 + sw * 6);
+                drawClipped(bx - rad, by - 1, rad * 2 + 1, 3, `rgba(253,214,54,${(0.24 * sw).toFixed(2)})`);
+                drawClipped(bx - 1, by - 1, 3, 3, '#fdd636');
+                break;
+              }
+              case 'neon_scroll': {
+                const si = Math.floor(animT * 4.0) % 6;
+                drawClipped(cx - 14, topY + 80 + si * 8, 5, 4, 'rgba(245,243,240,0.52)');
+                drawClipped(cx + 10, topY + 104 + ((si + 3) % 6) * 6, 5, 2, 'rgba(245,243,240,0.58)');
+                break;
+              }
+              case 'chime_pulse': {
+                const cp = 0.5 + 0.5 * Math.sin(animT * 1.8);
+                const rc = `rgba(253,214,54,${(0.22 * cp).toFixed(2)})`;
+                drawClipped(bx - 5, by - 9, 11, 1, rc);
+                drawClipped(bx - 5, by + 9, 11, 1, rc);
+                drawClipped(bx - 9, by - 5, 1, 11, rc);
+                drawClipped(bx + 9, by - 5, 1, 11, rc);
+                for (const d of [-1, 1]) {
+                  const fl = 0.5 + 0.5 * Math.sin(animT * 3.1 + d * 1.3);
+                  drawClipped(cx + d * 16 - 1, topY + 130, 3, 2, '#fdd636');
+                  drawClipped(cx + d * 16 - 2, topY + 132, 5, 2, `rgba(253,214,54,${(0.28 + fl * 0.16).toFixed(2)})`);
+                }
+                break;
+              }
+              case 'radio_wave': {
+                const blink = 0.5 + 0.5 * Math.sin(animT * 3.4);
+                drawClipped(bx - 3, by - 1, 7, 3, `rgba(214,59,61,${(0.22 + 0.26 * blink).toFixed(2)})`);
+                drawClipped(bx - 1, by - 1, 3, 3, '#d63b3d');
+                for (let wi = 0; wi < 2; wi++) {
+                  const wf = fposmod(animT * 0.52 + wi * 0.5, 1.0);
+                  const wr = Math.round(5 + wf * 22);
+                  const wa = (1 - wf) * 0.5;
+                  drawPixelArc(bx, by + 12, wr, wi === 0 ? `rgba(71,244,233,${wa.toFixed(2)})` : `rgba(245,91,166,${wa.toFixed(2)})`);
+                }
+                break;
+              }
+              case 'signal_steam': {
+                const sp = Math.floor(animT * 0.9) % 3;
+                const sxs = [cx - 8, cx - 1, cx + 5];
+                const scol = sp === 0 ? 'rgba(174,251,243,0.48)' : (sp === 1 ? 'rgba(253,214,54,0.48)' : 'rgba(214,59,61,0.48)');
+                drawClipped(sxs[sp], topY + 47, 5, 5, scol);
+                for (let si = 0; si < 4; si++) {
+                  const sf = fposmod(animT * 0.35 + si * 0.25, 1.0);
+                  const sx = cx - 5 + (si % 3) * 4 + Math.sin(animT * 1.4 + si) * 2;
+                  const sy = topY + 172 - sf * 26;
+                  drawClipped(sx, sy, 3, 2, `rgba(185,184,198,${((1 - sf) * 0.38).toFixed(2)})`);
+                }
+                break;
+              }
+              case 'bio_spore': {
+                const gp = 0.5 + 0.5 * Math.sin(animT * 2.0);
+                drawClipped(bx - 4, by - 3, 9, 6, `rgba(245,243,240,${(0.16 + 0.22 * gp).toFixed(2)})`);
+                for (let sp = 0; sp < 4; sp++) {
+                  const pf = fposmod(animT * 0.28 + sp * 0.25, 1.0);
+                  const spx = bx + Math.sin(animT * 1.7 + sp * 2.1) * 14;
+                  const spy = by + 16 - pf * 54;
+                  drawClipped(spx, spy, 2, 2, sp % 2 === 1 ? `rgba(245,91,166,${((1 - pf) * 0.78).toFixed(2)})` : `rgba(174,251,243,${((1 - pf) * 0.78).toFixed(2)})`);
+                }
+                break;
+              }
+              default:
+                break;
+            }
+          }
+
+          // 구획 하단 연석 미니 구역 푯말
+          const zname = zoneMap.get(bay.zoneId)?.name || bay.zoneId;
+          ctx.font = 'bold 8px "Malgun Gothic", sans-serif';
+          const tw = ctx.measureText(zname).width;
+          const px = Math.floor(bay.left + 8);
+          const py = Math.floor(gTop + 5);
+          const pw = clamp(Math.ceil(tw) + 16, 42, bay.width - 16);
+          if (px + pw > 2 && px < w - 2) {
+            ctx.fillStyle = 'rgba(13,12,39,0.92)';
+            ctx.fillRect(px, py, pw, 14);
+            ctx.strokeStyle = 'rgba(78,62,114,0.82)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, 13);
+            if (!blackout) {
+              ctx.fillStyle = '#cdacfa';
+              ctx.fillRect(px + 4, py + 5, 3, 3);
+            }
+            ctx.fillStyle = 'rgba(245,243,240,0.90)';
+            ctx.fillText(zname, px + 10, py + 10);
+          }
+
+          const wiresR = [
+            { x: cx + row.wireX1, y: topY + row.wireY1 },
+            { x: cx + row.wireX2, y: topY + row.wireY2 },
+            { x: cx + row.wireX3, y: topY + row.wireY3 },
+          ];
+          const wiresL = [
+            { x: cx - row.wireX1, y: topY + row.wireY1 },
+            { x: cx - row.wireX2, y: topY + row.wireY2 },
+            { x: cx - row.wireX3, y: topY + row.wireY3 },
+          ];
+          if (prevUnlocked) pushSpan(prevWires, wiresR, true, bay.zoneId);
+          prevWires = wiresL;
+        }
+        prevUnlocked = true;
+      } else {
+        // 미해금 평탄화 + 7단 딤드 베일 + 종단 전주 + 자물쇠 COMING SOON 표지
+        const clipL = Math.max(0, bay.left);
+        const clipR = Math.min(w, bay.right);
+        if (clipR > clipL) {
+          const veilH = 98;
+          const fadeW = 24;
+          const solidR = Math.min(clipR, bay.right - fadeW);
+          const steps = 7;
+          const bandH = Math.ceil(veilH / steps);
+          for (let si = 0; si < steps; si++) {
+            const frac = (si + 1) / steps;
+            const a = frac * frac * 0.36;
+            const by = Math.floor(gTop - veilH + si * bandH);
+            const bh = Math.min(bandH, gTop - by);
+            if (bh <= 0) continue;
+            if (solidR > clipL) {
+              ctx.fillStyle = `rgba(13,12,39,${a.toFixed(3)})`;
+              ctx.fillRect(clipL, by, solidR - clipL, bh);
+            }
+            const fx0 = Math.max(clipL, bay.right - fadeW);
+            if (clipR > fx0) {
+              for (let fi = 0; fi < 4; fi++) {
+                const fl = fx0 + fi * (fadeW * 0.25);
+                const fr = Math.min(clipR, fl + fadeW * 0.25);
+                if (fr > fl) {
+                  const fa = a * (1 - (fi + 1) / 4.5);
+                  ctx.fillStyle = `rgba(13,12,39,${fa.toFixed(3)})`;
+                  ctx.fillRect(fl, by, fr - fl, bh);
+                }
+              }
+            }
+          }
+        }
+
+        const btex = imgs.frontierBeacon;
+        const bW = btex ? btex.width : 52;
+        const bH = btex ? btex.height : 298;
+        const bLeft = Math.floor(bay.left + 2);
+        const bCx = bLeft + 30;
+        const bTop = Math.floor(gTop - bH - towerVShift);
+        if (btex && bLeft + bW > 0 && bLeft < w) {
+          const visH = Math.min(bH, gTop - bTop);
+          if (visH > 1) ctx.drawImage(btex, 0, 0, bW, visH, bLeft, bTop, bW, visH);
+          if (!blackout) {
+            const blink = 0.5 + 0.5 * Math.sin(animT * 2.2);
+            drawClipped(bCx - 2, bTop + 7, 5, 5, `rgba(192,136,72,${(0.26 * blink).toFixed(2)})`);
+            drawClipped(bCx, bTop + 9, 1, 1, blink > 0.45 ? '#fdd636' : '#c08848');
+          }
+        }
+
+        // 잠금 COMING SOON 표지판 (온전히 화면 안에 있을 때만)
+        const isNext = bay.kind === 'locked_next' && Boolean(bay.zoneId);
+        const bw = 114;
+        const bh = isNext ? 46 : 34;
+        let rx = Math.floor(bay.left + 58);
+        if (panorama.scrollX <= 0.5 && rx < 4 && bay.right >= bw + 10) rx = 4;
+        const ry = Math.floor(gTop - (isNext ? 68 : 56));
+        if (rx >= 4 && rx + bw <= w - 4) {
+          ctx.fillStyle = 'rgba(13,12,39,0.90)';
+          ctx.fillRect(rx - 1, ry - 1, bw + 2, bh + 2);
+          ctx.fillStyle = 'rgba(28,27,55,0.86)';
+          ctx.fillRect(rx, ry, bw, bh);
+          ctx.strokeStyle = 'rgba(185,184,198,0.54)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(rx + 0.5, ry + 0.5, bw - 1, bh - 1);
+
+          // 7x10 픽셀 자물쇠
+          const lx = rx + 8;
+          const ly = Math.floor(ry + (bh - 10) * 0.5);
+          ctx.fillStyle = '#0d0c27';
+          ctx.fillRect(lx - 1, ly + 3, 9, 8);
+          ctx.fillRect(lx, ly - 1, 7, 5);
+          ctx.fillStyle = '#b9b8c6';
+          ctx.fillRect(lx + 1, ly, 5, 1);
+          ctx.fillRect(lx + 1, ly + 1, 1, 3);
+          ctx.fillRect(lx + 5, ly + 1, 1, 3);
+          ctx.fillRect(lx, ly + 4, 7, 6);
+          ctx.fillStyle = '#0d0c27';
+          ctx.fillRect(lx + 3, ly + 6, 1, 2);
+
+          ctx.font = 'bold 8px "Malgun Gothic", sans-serif';
+          ctx.fillStyle = 'rgba(205,172,250,0.88)';
+          ctx.fillText('COMING SOON', rx + 21, ry + 13);
+          if (isNext) {
+            const nz = zoneMap.get(bay.zoneId);
+            ctx.fillStyle = 'rgba(185,184,198,0.92)';
+            ctx.fillText(`다음: ${nz?.name || bay.zoneId}`, rx + 21, ry + 26);
+            ctx.fillStyle = 'rgba(192,136,72,0.90)';
+            ctx.fillText('미해금 구역', rx + 21, ry + 39);
+          } else {
+            ctx.fillStyle = 'rgba(185,184,198,0.86)';
+            ctx.fillText('새 구역 준비 중', rx + 21, ry + 26);
+          }
+        }
+
+        if (prevUnlocked) {
+          const fy = stageCfg.panorama?.frontierWireY ?? [18, 18, 34];
+          const bWires = [
+            { x: bCx + 11, y: bTop + fy[0] },
+            { x: bCx + 6, y: bTop + fy[1] },
+            { x: bCx + 9, y: bTop + fy[2] },
+          ];
+          pushSpan(prevWires, bWires, false, '');
+        }
+        prevUnlocked = false;
+        break;
+      }
+    }
+
+    // 좌측 화면 밖으로 이어지는 개방 전력선 연장
+    if (prevUnlocked && panorama.bays.length <= panorama.openedTotal) {
+      const offTo = prevWires.map((wp) => ({ x: Math.min(-24, wp.x - 48), y: wp.y + 8 }));
+      pushSpan(prevWires, offTo, true, '');
+    }
+
+    // 3가닥 포물선 현수선(catenary) 전력망 + 데이터 패킷 + 파벌 미니 까마귀
+    const drawPixelPolyline = (pts, col, dy = 0) => {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let pi = 0; pi < pts.length; pi++) {
+        const px = pts[pi].x + 0.5;
+        const py = pts[pi].y + dy + 0.5;
+        if (pi === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    };
+
+    const fullDecor = params.decorTier === 'full';
+    let synDrawn = 0;
+    const synQuota = fullDecor ? 8 : 0;
+
+    wireSpans.forEach((span, spanIdx) => {
+      const wcol = span.powered ? '#0d0c27' : 'rgba(36,34,81,0.88)';
+      span.strands.forEach((st, wi) => {
+        if (st.pts.length >= 2) {
+          drawPixelPolyline(st.pts, wcol, 0);
+          if (span.powered && wi === 0 && !blackout) {
+            drawPixelPolyline(st.pts, 'rgba(78,62,114,0.34)', -1);
+          }
+        }
+        if (span.powered && fullDecor && !blackout && wi === 1) {
+          for (let pi = 0; pi < 2; pi++) {
+            const ptT = fposmod(animT * 0.34 + spanIdx * 0.27 + pi * 0.5, 1.0);
+            const ppos = sampleCatenary(st.a.x, st.a.y, st.b.x, st.b.y, st.strandSag, ptT);
+            if (ppos.x >= 0 && ppos.x < w && ppos.y < gTop) {
+              ctx.fillStyle = (spanIdx + pi) % 2 === 0 ? '#47f4e9' : '#f55ba6';
+              ctx.fillRect(Math.floor(ppos.x - 1), Math.floor(ppos.y), 3, 2);
+            }
+          }
+        }
+        if (span.powered && wi === 0 && st.gentle && synDrawn < synQuota) {
+          for (const perchT of [0.34, 0.68]) {
+            if (synDrawn >= synQuota) break;
+            const cpos = sampleCatenary(st.a.x, st.a.y, st.b.x, st.b.y, st.strandSag, perchT);
+            if (cpos.x >= 10 && cpos.x <= w - 10 && cpos.y >= 16 && cpos.y < gTop) {
+              const faceR = (synDrawn % 2) === 0;
+              const dir = faceR ? 1 : -1;
+              const fx = Math.floor(cpos.x);
+              const fy = Math.floor(cpos.y);
+              ctx.fillStyle = '#0d0c27'; ctx.fillRect(fx - 3, fy - 5, 6, 4);
+              ctx.fillStyle = '#3a3874'; ctx.fillRect(fx - 2, fy - 4, 4, 2);
+              ctx.fillStyle = '#4d4b94'; ctx.fillRect(fx - 1, fy - 4, 2, 1);
+              const hx = fx + (faceR ? 1 : -4);
+              ctx.fillStyle = '#3a3874'; ctx.fillRect(hx, fy - 8, 3, 3);
+              ctx.fillStyle = '#b9b8c6'; ctx.fillRect(fx + dir * 3, fy - 7, 2, 1);
+              if (fposmod(animT * 0.85 + synDrawn * 1.9, 4.2) < 3.8) {
+                ctx.fillStyle = '#fdd636'; ctx.fillRect(hx + (faceR ? 1 : 0), fy - 7, 1, 1);
+              }
+              ctx.fillStyle = '#0d0c27'; ctx.fillRect(fx - dir * 4, fy - 3, 2, 2);
+              ctx.fillStyle = '#87869a'; ctx.fillRect(fx - 1, fy - 1, 1, 1); ctx.fillRect(fx + 1, fy - 1, 1, 1);
+              synDrawn++;
+            }
+          }
+        }
+      });
+    });
+  }
+
+  _drawForeground(ctx, stageCfg, layout, skyMeta, params, imgs, panorama = null) {
     const vp = stageCfg.viewport;
-    // 1. 땅 (ground.png 좌우 반복)
+    const isWide = Boolean(panorama && !panorama.isCompact);
+    // 1. 땅 (ground.png 우측 홈 위상 고정 좌우 반복 + 파노라마 구역 연석/외곽 자갈길)
     ctx.fillStyle = vp.groundColor || '#16171d';
     ctx.fillRect(0, layout.groundTop, layout.viewW, layout.groundH);
     if (imgs.ground) {
       const gw = imgs.ground.width;
-      const centerX = Math.floor((layout.viewW - gw) * 0.5);
-      let startX = centerX;
+      let startX = isWide ? Math.floor(layout.homeLeft) : Math.floor((layout.viewW - gw) * 0.5);
       while (startX > 0) startX -= gw;
       for (let x = startX; x < layout.viewW; x += gw) {
         ctx.drawImage(imgs.ground, x, layout.groundTop);
       }
     }
+    if (isWide) {
+      this._drawPanoramaGroundDetails(ctx, layout, panorama, skyMeta.blackout > 0.5, params.weather === 'neon_snow');
+    }
 
-    // 2. 전봇대 (pole_piece 세로 반복 + pole_base + pole_top + 좌우 연장 전선)
+    // 1.5 와이드 파노라마 중경 인프라·전송탑·현수선 전력망·COMING SOON (WorldInfraLayer 1:1)
+    if (isWide && params.layers.worldInfra !== false) {
+      this._drawWorldInfra(ctx, stageCfg, layout, panorama, skyMeta, params, imgs);
+    }
+
+    // 2. 우측 홈 전봇대 (pole_piece 세로 반복 + pole_base + pole_top + 연장 전선)
+    const homeVisible = !isWide || (layout.homeLeft < layout.viewW + 40 && layout.homeRight > -40);
+    if (!homeVisible) return;
+
     const pr = layout.poleRect;
     const midX = pr.x + pr.w * 0.5;
     if (imgs.polePiece) {
@@ -1476,7 +2395,7 @@ export class StageCompositor {
         const topLeft = Math.floor(midX - imgs.poleTop.width * 0.5);
         const topY = pr.y - (vp.poleTopRise ?? 28);
         ctx.fillStyle = '#17182f';
-        if (topLeft > 0) {
+        if (!isWide && topLeft > 0) {
           for (const wy of [25, 19, 32]) ctx.fillRect(0, topY + wy, topLeft, 1);
         }
         if (topLeft + imgs.poleTop.width < layout.viewW) {
@@ -1841,15 +2760,16 @@ export class StageCompositor {
     const rainInt = skyMeta.rainDim;
     if (strength <= 0.001 || (nf <= 0.05 && rainInt <= 0.01)) return;
 
-    const { viewW, viewH, nestPos, catCenter, poleRect, horizonY, groundTop, moonBase } = layout;
+    const { viewW, viewH, nestPos, catCenter, poleRect, horizonY, groundTop, moonBase, homeCenterX } = layout;
     const lightCanvas = this._ensureCanvas('_lightCanvas', viewW, viewH);
     const ditherStr = params.ditherStrength ?? stageCfg.sky.ditherStrength ?? 0.9;
-    const animStep = Math.floor(params.animTime * 6) / 6;
+    const animHz = viewW > 540 ? 2 : 6;
+    const animStep = Math.floor(params.animTime * animHz) / animHz;
     const blackout = skyMeta.blackout > 0.5;
     const hasDecor = params.decorTier && params.decorTier !== 'none';
 
     const key = [
-      viewW, viewH, zone.id, Math.round(nf * 100), rainInt, blackout ? 1 : 0,
+      viewW, viewH, Math.round(homeCenterX), zone.id, Math.round(nf * 100), rainInt, blackout ? 1 : 0,
       hasDecor ? 1 : 0, Math.round(skyMeta.moonIllum * 100), skyMeta.moonVis,
       Math.round(ditherStr * 100), animStep.toFixed(2),
     ].join('|');
@@ -1888,12 +2808,19 @@ export class StageCompositor {
         return Math.exp(-r2 * tight) * edge;
       };
 
+      const ptMinX = Math.max(0, Math.floor(Math.min(nestPos.x - 56, catCenter.x - 40, decorX - 36, rimSpotX - 58)));
+      const ptMaxX = Math.min(viewW, Math.ceil(Math.max(nestPos.x + 56, catCenter.x + 40, decorX + 36, rimSpotX + 58)));
+
       for (let py = 0; py < viewH; py++) {
         const ridgeBand = moonWash > 0.001 ? Math.exp(-Math.pow((py - horizonY) / 14, 2)) : 0;
         const inRainFloor = rainRef > 0.01 && py >= groundTop && py <= groundTop + 22;
+        const hasFullRow = inRainFloor || ridgeBand > 0.01;
+        const x0 = hasFullRow ? 0 : ptMinX;
+        const x1 = hasFullRow ? viewW : ptMaxX;
+        if (x1 <= x0) continue;
         const depth = inRainFloor ? (py - groundTop) / 22 : 0;
 
-        for (let px = 0; px < viewW; px++) {
+        for (let px = x0; px < x1; px++) {
           let ar = 0, ag = 0, ab = 0;
           if (nestGlow > 0.001) {
             const nRaw = pointLight(px, py, nestPos.x, nestPos.y + 2, 54, 2.3) * nestGlow * breatheN;
@@ -1971,7 +2898,11 @@ export class StageCompositor {
     const viewW = params.viewW || stageCfg.viewport.width || 180;
     const viewH = params.viewH || stageCfg.viewport.baseHeight || 440;
     const scale = params.scale || 2;
-    const layout = computeStageLayout(viewW, viewH, stageCfg.viewport);
+    const bayW = stageCfg.panorama?.bayWidth ?? 180;
+    const unlockedZones = params.unlockedZones ?? stageCfg.zones.length;
+    const scrollX = params.scrollX ?? 0;
+    const panorama = computePanoramaLayout(viewW, zone.id, stageCfg.zones, unlockedZones, bayW, scrollX);
+    const layout = computeStageLayout(viewW, viewH, stageCfg.viewport, panorama);
     this._lastLayout = layout;
 
     const nat = this._ensureCanvas('_natCanvas', viewW, viewH);
@@ -1980,7 +2911,7 @@ export class StageCompositor {
     ctx.clearRect(0, 0, viewW, viewH);
 
     // 1. 하늘 셰이더 / 시간대 그라데이션
-    const skyMeta = this._renderSkyBuffer(stageCfg, zone, layout, params);
+    const skyMeta = this._renderSkyBuffer(stageCfg, zone, layout, params, panorama);
     ctx.drawImage(skyMeta.skyCanvas, 0, 0);
 
     // 2. 해시 반짝임 별 & 폴백 달
@@ -1989,24 +2920,24 @@ export class StageCompositor {
       this._drawFallbackMoon(ctx, layout, skyMeta.moonVis);
     }
 
-    // 3. 실제 천구 별자리
+    // 3. 실제 천구 별자리 (와이드 > 340px 시 260° 원통 파노라마 천구)
     if (params.layers.constellations) {
-      this._drawConstellations(ctx, stageCfg, layout, skyMeta, params);
+      this._drawConstellations(ctx, stageCfg, layout, skyMeta, params, panorama);
     } else {
       this._lastConstellations = [];
     }
 
     // 4. 5단 원근 스카이라인 (Layer 1 최원경 + Layer 2 중원경 + 모노레일)
     if (params.layers.skylines) {
-      this._drawParallaxSkylines(ctx, stageCfg, zone, layout, skyMeta, params);
+      this._drawParallaxSkylines(ctx, stageCfg, zone, layout, skyMeta, params, panorama);
     }
 
-    // 5. 구역 지붕 Back + RoofGlow + 지붕 간 대기 안개 + 구역 지붕 Front
-    this._drawRoofsAndGlows(ctx, stageCfg, zone, layout, skyMeta, params, imgs);
+    // 5. 구역 지붕 Back + RoofGlow + 지붕 간 대기 안개 + 구역 지붕 Front (다중 베이 파노라마)
+    this._drawRoofsAndGlows(ctx, stageCfg, zone, layout, skyMeta, params, imgs, panorama);
 
-    // 6. 전경 무대 (땅 · 전봇대 · 투자 데코 · 둥지 · 까마귀 · 상인 · 조수)
+    // 6. 전경 무대 (땅 · 중경 인프라/현수선 · 전봇대 · 투자 데코 · 둥지 · 까마귀 · 상인 · 조수)
     if (params.layers.foreground) {
-      this._drawForeground(ctx, stageCfg, layout, params, imgs);
+      this._drawForeground(ctx, stageCfg, layout, skyMeta, params, imgs, panorama);
     }
 
     // 7. 날씨 (비/눈/유성/폴백 오로라) + 3단 공기 입자
@@ -2034,6 +2965,13 @@ export class StageCompositor {
         ctx.fillStyle = 'rgba(205,172,250,0.6)';
         ctx.fillRect(0, stratoY, viewW, 1);
       }
+      if (!panorama.isCompact) {
+        ctx.fillStyle = 'rgba(71,244,233,0.32)';
+        for (const bay of panorama.bays) {
+          const bx = Math.floor(bay.left);
+          if (bx > 0 && bx < viewW) ctx.fillRect(bx, layout.coverY, 1, viewH - layout.coverY);
+        }
+      }
     }
 
     // 최종 캔버스에 정수 배율 픽셀 크리습 업스케일
@@ -2048,9 +2986,15 @@ export class StageCompositor {
     octx.clearRect(0, 0, outW, outH);
     octx.drawImage(nat, 0, 0, outW, outH);
 
+    const fovDeg = isPanoramicSky(layout.constellationRect)
+      ? Math.round(panoramicFovDeg(layout.constellationRect.w))
+      : Math.round(layout.constellationRect.w / clamp(Math.min(layout.constellationRect.w / 84.0, layout.constellationRect.h / 80.0), 1.85, 3.4));
+
     return {
       zone,
       layout,
+      panorama,
+      fovDeg,
       starsRate: skyMeta.mixed.stars,
       moonIllum: skyMeta.moonIllum,
       moonVis: skyMeta.moonVis > 0.5,

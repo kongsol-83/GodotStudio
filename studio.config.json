@@ -26,6 +26,7 @@
   "launch": {
     "fixedFps": 60,
     "bootFrames": 240,
+    "unifiedBootFrames": 6,
     "windowPosition": "-4000,-4000"
   },
   "budgets": {

@@ -63,7 +63,7 @@ encrypt_directory=false
 
 custom_template/debug=""
 custom_template/release=""
-debug/export_console_wrapper=2
+debug/export_console_wrapper=${release ? 0 : 2}
 binary_format/embed_pck=false
 texture_format/s3tc_bptc=true
 texture_format/etc2_astc=false
@@ -72,7 +72,7 @@ application/modify_resources=false
 `;
 }
 
-function collectLicenseFiles(dataDir) {
+function collectLicenseFiles(dataDir, gameDir = '') {
   const rows = loadTables(dataDir).tables.assets?.rows ?? [];
   const seen = new Set();
   const byName = new Map();
@@ -87,6 +87,11 @@ function collectLicenseFiles(dataDir) {
     if (byName.has(name) && byName.get(name) !== raw) fail(`license_file 파일 이름이 겹칩니다: ${name} (${byName.get(name)}, ${raw})`);
     byName.set(name, raw);
     list.push({ raw, relPath, name });
+  }
+  const steamLic = gameDir ? path.join(gameDir, 'addons', 'godotsteam', 'license.md') : '';
+  if (steamLic && existsSync(steamLic) && !byName.has('GodotSteam-MIT.txt')) {
+    byName.set('GodotSteam-MIT.txt', 'res://addons/godotsteam/license.md');
+    list.push({ raw: 'res://addons/godotsteam/license.md', relPath: 'addons/godotsteam/license.md', name: 'GodotSteam-MIT.txt' });
   }
   return list;
 }
@@ -168,8 +173,8 @@ async function build([slug], flags) {
   const r = await godot(['--headless', '--path', staging, '--export-release', PRESET, exe], { timeoutMs: 600000 });
   const errors = logErrors(imp.stdout + imp.stderr + r.stdout + r.stderr);
   if (r.code !== 0 || !existsSync(exe)) fail(`내보내기 실패\n${errors.join('\n')}\n${r.stderr.slice(-2000)}`);
-  cpSync(path.join(staging, 'data'), path.join(out, 'data'), { recursive: true, filter: (s) => !s.endsWith('.import') });
-  const licenseList = collectLicenseFiles(path.join(staging, 'data'));
+  cpSync(path.join(staging, 'data'), path.join(out, 'data'), { recursive: true, filter: (s) => !s.endsWith('.import') && !s.endsWith('.translation') });
+  const licenseList = collectLicenseFiles(path.join(staging, 'data'), staging);
   const licenses = [];
   if (licenseList.length) {
     const licOut = path.join(out, 'licenses');
@@ -202,7 +207,7 @@ async function check([slug]) {
   const consoleExe = path.join(out, `${slug}.console.exe`);
   if (!existsSync(exe)) fail('빌드가 없습니다. npm run export -- build <slug>');
   const runner = existsSync(consoleExe) ? consoleExe : exe;
-  const evidenceRoot = path.join(p.evidence, '_release');
+  const evidenceRoot = path.join(p.evidence ?? path.join(p.studio, 'evidence'), '_release');
   const attempt = nextAttempt(evidenceRoot);
   const dir = path.join(evidenceRoot, String(attempt));
   mkdirSync(dir, { recursive: true });
@@ -242,7 +247,7 @@ async function check([slug]) {
 
   const licProblems = [];
   const licFiles = [];
-  for (const item of collectLicenseFiles(dataDir)) {
+  for (const item of collectLicenseFiles(dataDir, p.game)) {
     const orig = path.join(p.game, ...item.relPath.split('/'));
     const bundled = path.join(out, 'licenses', item.name);
     licFiles.push(item.name);

@@ -4,8 +4,35 @@ import path from 'node:path';
 import { BOM, parseCsv, stringifyCsv } from './csv.mjs';
 
 export const VALUE_HEADER = ['key', 'value', 'type', 'min', 'max', 'step', 'desc'];
+export const SCHEMA_HEADER = ['column', 'type', 'min', 'max', 'ref', 'required', 'desc'];
 export const TYPES = new Set(['int', 'float', 'bool', 'string', 'color', 'path', 'id']);
 export const KEEP_IMPORT = '[remap]\n\nimporter="keep"\n';
+
+const ENUM_WHITELISTS = {
+  'upgrades.effect': new Set(['exp_mult', 'eye', 'helper', 'pole_extend', 'pouch', 'shelf', 'speed']),
+  'acts.mood': new Set(['bored', 'happy', 'idle', 'react', 'sleepy']),
+  'acts.look': new Set([
+    'back_turn', 'bounce', 'dawdle', 'doze', 'flutter', 'hop', 'lookout',
+    'nap_deep', 'one_eye', 'peck', 'preen', 'rummage', 'stomp', 'strut', 'yawn',
+  ]),
+  'odd_events.effect_a': new Set([
+    'bond_big', 'bond_small', 'cat_embarrassed_deal', 'coin_big', 'coin_med', 'coin_small',
+    'down_reverse_buy', 'free_bluff_charm', 'glitch_coin_jackpot', 'heat_cool',
+    'patience_charm', 'purse_overcharge', 'rare_gift', 'regard_burst', 'speed_burst',
+    'surge_accel', 'vip_accel', 'xp_boost',
+  ]),
+  'odd_events.effect_b': new Set([
+    'bond_big', 'bond_small', 'cat_embarrassed_deal', 'coin_big', 'coin_med', 'coin_small',
+    'down_reverse_buy', 'free_bluff_charm', 'glitch_coin_jackpot', 'heat_cool',
+    'patience_charm', 'purse_overcharge', 'rare_gift', 'regard_burst', 'speed_burst',
+    'surge_accel', 'vip_accel', 'xp_boost',
+  ]),
+  'odd_events.effect_idle': new Set(['bond_small', 'coin_small', 'regard_burst']),
+  'world_infra.fx_kind': new Set([
+    'bio_spore', 'chime_pulse', 'festoon', 'lamp', 'neon_scroll',
+    'radar_sweep', 'radio_wave', 'signal_steam',
+  ]),
+};
 
 const COLOR = /^#?([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 const NAMED_COLOR = /^[a-z_]+$/i;
@@ -64,14 +91,28 @@ export function loadTables(dataDir) {
     } else {
       const schemaFile = path.join(dataDir, `${name}.schema.csv`);
       const schema = {};
+      let schemaHeader = null;
       if (existsSync(schemaFile)) {
-        for (const r of readRows(schemaFile).slice(1)) {
-          const [column, type, min, max, ref, required, desc] = r.map((c) => c.trim());
-          if (column) schema[column] = { type: type || 'string', min, max, ref, required: required === 'true', desc };
+        const sRows = readRows(schemaFile);
+        schemaHeader = (sRows[0] ?? []).map((c) => c.trim().toLowerCase());
+        const idx = Object.fromEntries(schemaHeader.map((h, i) => [h, i]));
+        const cell = (r, key) => (idx[key] !== undefined ? (r[idx[key]] ?? '').trim() : '');
+        for (const r of sRows.slice(1)) {
+          const column = cell(r, 'column');
+          if (column) {
+            schema[column] = {
+              type: cell(r, 'type') || 'string',
+              min: cell(r, 'min'),
+              max: cell(r, 'max'),
+              ref: cell(r, 'ref'),
+              required: cell(r, 'required') === 'true',
+              desc: cell(r, 'desc'),
+            };
+          }
         }
       }
       const items = rows.slice(1).map((r) => Object.assign(Object.fromEntries(header.map((h, i) => [h, (r[i] ?? '').trim()])), { _line: r.line }));
-      tables[name] = { kind: 'rows', file, header, rows: items, schema, hasSchema: existsSync(schemaFile) };
+      tables[name] = { kind: 'rows', file, header, rows: items, schema, hasSchema: existsSync(schemaFile), schemaFile, schemaHeader };
     }
   }
   return { tables, values };
@@ -103,6 +144,9 @@ export function validateData(gameDir, { refs = [] } = {}) {
       continue;
     }
     if (!t.hasSchema) add(t.file, 1, `${name}.schema.csv 가 없습니다`);
+    else if (t.schemaHeader && SCHEMA_HEADER.some((h, i) => t.schemaHeader[i] !== h)) {
+      add(t.schemaFile, 1, `${name}.schema.csv 헤더가 표준(${SCHEMA_HEADER.join(',')})과 다릅니다(${t.schemaHeader.join(',')})`);
+    }
     const seen = new Set();
     for (const row of t.rows) {
       if (!row.id) {
@@ -130,9 +174,26 @@ export function validateData(gameDir, { refs = [] } = {}) {
           const ok = target?.kind === 'rows' ? target.rows.some((x) => x[refCol] === raw) : target?.kind === 'values' ? values.has(raw) : false;
           if (!ok) add(t.file, row._line, `${row.id}.${col}: ${meta.ref} 에 ${raw} 가 없습니다`);
         }
+        const enumKey = `${name}.${col}`;
+        if (ENUM_WHITELISTS[enumKey] && !ENUM_WHITELISTS[enumKey].has(raw)) {
+          add(t.file, row._line, `${row.id}.${col}: 허용되지 않은 enum 값(${raw})`);
+        }
+      }
+      if (name === 'sounds' && row.variants) {
+        for (const v of row.variants.split('|').map((s) => s.trim()).filter(Boolean)) {
+          if (!tables.assets?.rows.some((x) => x.id === v)) {
+            add(t.file, row._line, `${row.id}.variants: assets.id 에 ${v} 가 없습니다`);
+          }
+        }
       }
     }
   }
+  const countFmtSpecs = (str) => {
+    if (!str) return 0;
+    const stripped = String(str).replace(/%%/g, '');
+    const m = stripped.match(/%[+\-0 #]*(?:\d+)?(?:\.\d+)?[sdfox]/g);
+    return m ? m.length : 0;
+  };
   for (const ref of refs) {
     const ok =
       ref.kind === 'value' ? values.has(ref.key)
@@ -141,18 +202,50 @@ export function validateData(gameDir, { refs = [] } = {}) {
       : ref.kind === 'scene' ? tables.scenes?.rows.some((r) => r.id === ref.key)
       : ref.kind === 'row' ? tables[ref.table]?.rows?.some((r) => r.id === ref.key)
       : true;
-    if (!ok) issues.push({ file: ref.file, line: ref.line, message: `코드가 부르는 ${ref.kind} ${ref.table ? ref.table + '/' : ''}${ref.key} 가 데이터에 없습니다` });
+    if (!ok) {
+      issues.push({ file: ref.file, line: ref.line, message: `코드가 부르는 ${ref.kind} ${ref.table ? ref.table + '/' : ''}${ref.key} 가 데이터에 없습니다` });
+    } else if (ref.kind === 'text' && ref.argCount !== undefined) {
+      const row = tables.strings?.rows.find((r) => r.id === ref.key);
+      if (row) {
+        const expected = countFmtSpecs(row.ko ?? row.text ?? '');
+        if (expected !== ref.argCount) {
+          issues.push({ file: ref.file, line: ref.line, message: `strings/${ref.key} 포맷 인자 불일치(기대 ${expected}개, 호출 ${ref.argCount}개)` });
+        }
+      }
+    }
   }
   return { issues, tables, values };
 }
 
 const REF_PATTERNS = [
   { kind: 'value', re: /StudioData\.(?:value|num|integer|flag|color|get_string|meta)\(\s*"([^"]+)"/g },
-  { kind: 'text', re: /StudioData\.text\(\s*"([^"]+)"/g },
+  { kind: 'text', re: /(?:StudioData|PetName)\.text\(\s*"([^"]+)"(?:\s*,\s*\[([^\]]*)\])?/g },
   { kind: 'asset', re: /StudioData\.asset(?:_path)?\(\s*"([^"]+)"/g },
-  { kind: 'scene', re: /StudioData\.scene\(\s*"([^"]+)"/g },
+  { kind: 'scene', re: /StudioData\.(?:scene|preload_scene)\(\s*"([^"]+)"/g },
   { kind: 'row', re: /StudioData\.row\(\s*"([^"]+)"\s*,\s*"([^"]+)"/g },
 ];
+
+function countTopLevelItems(raw) {
+  const s = raw.trim();
+  if (!s) return 0;
+  let depth = 0;
+  let inStr = null;
+  let count = 1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") inStr = ch;
+    else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) count++;
+  }
+  if (depth !== 0 || inStr) return undefined;
+  return count;
+}
 
 export function codeRefs(gameDir, files) {
   const refs = [];
@@ -165,7 +258,10 @@ export function codeRefs(gameDir, files) {
         for (const m of line.matchAll(re)) {
           const rel = path.relative(gameDir, file).split(path.sep).join('/');
           if (kind === 'row') refs.push({ kind, table: m[1], key: m[2], file: rel, line: i + 1 });
-          else refs.push({ kind, key: m[1], file: rel, line: i + 1 });
+          else if (kind === 'text' && m[2] !== undefined) {
+            const argCount = countTopLevelItems(m[2]);
+            refs.push({ kind, key: m[1], file: rel, line: i + 1, ...(argCount !== undefined ? { argCount } : {}) });
+          } else refs.push({ kind, key: m[1], file: rel, line: i + 1 });
         }
       }
     });

@@ -22,6 +22,7 @@
     "art-studio": "node tools/art-studio.mjs",
     "audio": "node tools/audio.mjs",
     "export": "node tools/export.mjs",
+    "sign": "node tools/sign-release.mjs run",
     "validate": "node tools/validate.mjs",
     "test": "node --test tests/*.test.mjs"
   }

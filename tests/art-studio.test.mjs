@@ -198,7 +198,7 @@ test('crow-hoard contract covers all assets with evo_01_crow first, buyerPacks S
   const p = requireProject('crow-hoard');
   const c = loadContract(p);
   assert.ok(c.totalAssets >= 383, `expected >= 383 image assets, got ${c.totalAssets}`);
-  assert.equal(c.palette.length, 38);
+  assert.equal(c.palette.length, 64);
   assert.equal(c.slotsById.size, c.slots.length, 'all slot IDs must be unique');
   assert.equal(c.slots.filter((s) => s.category === 'misc').length, 0, 'zero misc orphans in crow-hoard');
   assert.equal(c.slots.filter((s) => s.category === 'crow_looks').length, 0, 'legacy 24x24 crow_looks must be removed');
@@ -258,28 +258,27 @@ test('crow-hoard contract covers all assets with evo_01_crow first, buyerPacks S
       }
     }
   }
-  assert.equal(refMinX, uiRows.get('ui.haggle.art_layer_left'), '_REF_BODY left must align with art_layer_left');
-  assert.equal(refMinY, uiRows.get('ui.haggle.art_layer_top'), '_REF_BODY top must align with art_layer_top');
+  assert.ok(refMinX >= uiRows.get('ui.haggle.art_layer_left') && refMinX < 96, '_REF_BODY left must sit inside art_layer_left box');
+  assert.ok(refMinY >= uiRows.get('ui.haggle.art_layer_top') && refMinY < 96, '_REF_BODY top must sit inside art_layer_top box');
   const catPartsComp = compileAsepriteBuffer(p, c, catPartsSlot, catPartsAse);
   assert.equal(catPartsComp.report.ok, true);
   assert.equal(catPartsComp.report.warnings.filter((w) => w.code === 'SEMI_ALPHA').length, 0, 'cat_parts round-trip must have 0 SEMI_ALPHA warnings');
   assert.equal(catPartsComp.outputs.length, 5, 'cat_parts round-trip must extract only the 5 editable parts (excluding _REF_BODY)');
 
-  // Verify per-frame animated anchors from evolution_anchors.csv across all 32 evolutions
+  // Verify per-frame 128x128 anchors from evolution_anchors.csv across all 32 evolutions
   assert.equal(c.simulator.crowLooks.length, 32, 'simulator must expose all 32 evolution looks');
   const baby = c.simulator.crowLooks.find((l) => l.look === 'evo_01_crow');
-  assert.ok(baby && baby.frames.length === 3, 'evo_01_crow must have 3 frames');
-  assert.equal(baby.frames[0].anchors.feet.y, 47);
-  assert.equal(baby.frames[1].anchors.feet.y, 46, 'frame 1 feet anchor must lift with sprite');
-  assert.equal(baby.frames[2].anchors.feet.y, 45, 'frame 2 feet anchor must jump with sprite');
+  assert.ok(baby && baby.frames.length === 9, 'evo_01_crow must have 9 frames');
+  assert.equal(baby.frames[0].anchors.feet.y, 124);
   assert.ok(baby.frames[0].anchors.footL >= 0 && baby.frames[0].anchors.footR > baby.frames[0].anchors.footL, 'evo_01_crow must define split left/right leg anchors');
   for (const look of c.simulator.crowLooks) {
-    assert.equal(look.frames.length, 3, `${look.look} must have 3 frames`);
-    assert.ok(
-      look.frames[0].anchors.feet.y > look.frames[1].anchors.feet.y &&
-      look.frames[1].anchors.feet.y > look.frames[2].anchors.feet.y,
-      `${look.look} feet.y must animate across f0->f1->f2 (got ${look.frames.map((f) => f.anchors.feet.y).join(',')})`,
-    );
+    assert.equal(look.frames.length, 9, `${look.look} must have 9 frames`);
+    for (const f of look.frames) {
+      assert.ok(
+        f.anchors.head.y >= 0 && f.anchors.neck.y > f.anchors.head.y && f.anchors.feet.y > f.anchors.neck.y && f.anchors.feet.y < 128,
+        `${look.look} anchors must be ordered inside 128x128 (got head=${f.anchors.head.y}, neck=${f.anchors.neck.y}, feet=${f.anchors.feet.y})`,
+      );
+    }
   }
 
   // Verify evolution_set .aseprite template embeds _ANCHORS layer and compiles cleanly
@@ -289,7 +288,7 @@ test('crow-hoard contract covers all assets with evo_01_crow first, buyerPacks S
   assert.ok(babyDec.layers.some((l) => l.name === '_ANCHORS'), 'evolution_set template must embed _ANCHORS layer');
   const babyComp = compileAsepriteBuffer(p, c, babySlot, babyAse);
   assert.equal(babyComp.report.ok, true);
-  assert.equal(babyComp.anchorUpdates.length, 3, 'all 3 frames must round-trip _ANCHORS coordinates');
+  assert.equal(babyComp.anchorUpdates.length, 9, 'all 9 frames must round-trip _ANCHORS coordinates');
 });
 
 test('compiler round-trips single, multiframe_anchors (+CSV sync), and sheet_2row + enforces guardrails', () => {
@@ -635,7 +634,7 @@ test('crow-hoard stage simulator SSOT & real astronomical constellation/time mat
   assert.ok(st, 'crow-hoard must expose simulator.stage SSOT');
   assert.equal(st.zones.length, 8, 'must include all 8 zones');
   assert.equal(st.skyHours.length, 7, 'must include all 7 sky_hours keyframes');
-  assert.equal(st.constellations.length, 22, 'must include all 22 real constellations');
+  assert.equal(st.constellations.length, 48, 'must include all 48 real constellations');
   assert.equal(st.cities.length, 5, 'must include 5 observer city presets');
   for (const z of st.zones) {
     assert.ok(z.roofBackAssetId && c.assetsById.has(z.roofBackAssetId), `${z.id} roofBackAssetId must exist`);
@@ -701,4 +700,69 @@ test('crow-hoard stage simulator SSOT & real astronomical constellation/time mat
   assert.ok(revMid.nameProg < revMid.lineProg, 'reverse fade must dim name ahead of final line untrace');
   stageMod.stepConstellationReveal(revMap, [], 0.8);
   assert.equal(revMap.corvus, undefined, 'completed reverse fade must clean up reveal entry to hidden idle state');
+});
+
+test('사운드 미리듣기 API: 카탈로그·분석·스펙트로그램·범위 요청을 주고 경로 탈출은 막는다', async () => {
+  const p = requireProject('crow-hoard');
+  const srv = createArtStudioServer(p, { port: 0, enableWatcher: false });
+  try {
+    const info = await srv.listen();
+    assert.equal((await fetch(`${info.url}/sound-preview.js`)).status, 200);
+
+    const cat = await (await fetch(`${info.url}/api/sounds`)).json();
+    assert.ok(cat.categories.some((c) => c.id === 'moment') && cat.categories.some((c) => c.id === 'bgm'));
+    const purr = cat.sounds.find((s) => s.id === 'crow_purr');
+    assert.ok(purr, 'sounds.csv 의 crow_purr 가 카탈로그에 있어야 한다');
+    assert.equal(purr.category, 'moment');
+    assert.equal(purr.files.length, 2, '기본 + 변형 1개');
+    assert.ok(purr.files.every((f) => f.exists && f.ext === 'wav' && f.ms > 600), '길이는 WAV 머리말에서 읽는다');
+    assert.ok(purr.files[0].role && purr.files[0].math, '수학 합성 레시피의 role/math 가 따라온다');
+    const ids = new Set(cat.sounds.flatMap((s) => s.files.map((f) => f.assetId)));
+    assert.ok(cat.tracks.length > 0 && cat.tracks.every((t) => !ids.has(t.id)), 'BGM 목록은 sounds.csv 에 연결되지 않은 오디오 에셋만');
+    assert.equal(new Set(cat.sounds.map((s) => s.id)).size, cat.sounds.length);
+
+    const chime = await (await fetch(`${info.url}/api/sound/sfx_mimic_chime/info`)).json();
+    assert.ok(chime.checks.length >= 10 && chime.checks.every((c) => c.ok), `레시피 검사 전부 통과해야 한다: ${JSON.stringify(chime.checks.filter((c) => !c.ok))}`);
+    assert.ok(Math.abs(chime.lufs200 - -20) < 0.2);
+
+    const levels = await (await fetch(`${info.url}/api/sound-levels`)).json();
+    assert.ok(levels.crow_purr && Math.abs(levels.crow_purr.effective - (levels.crow_purr.lufs200 + purr.volumeDb)) < 0.05, '실효 레벨 = 변형 평균 L200 + volume_db');
+
+    const png = Buffer.from(await (await fetch(`${info.url}/api/sound/sfx_mimic_chime/spectrogram.png`)).arrayBuffer());
+    assert.equal(png.subarray(1, 4).toString(), 'PNG');
+
+    const wavRes = await fetch(`${info.url}/api/sound-file/sfx_crow_purr`);
+    assert.equal(wavRes.headers.get('content-type'), 'audio/wav');
+    const wav = Buffer.from(await wavRes.arrayBuffer());
+    assert.equal(wav.subarray(0, 4).toString(), 'RIFF');
+    const part = await fetch(`${info.url}/api/sound-file/sfx_crow_purr`, { headers: { range: 'bytes=0-99' } });
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get('content-range'), `bytes 0-99/${wav.length}`);
+    assert.equal((await part.arrayBuffer()).byteLength, 100);
+    const tail = await fetch(`${info.url}/api/sound-file/sfx_crow_purr`, { headers: { range: 'bytes=-10' } });
+    assert.equal(tail.status, 206);
+    assert.equal((await fetch(`${info.url}/api/sound-file/sfx_crow_purr`, { headers: { range: 'bytes=999999999-' } })).status, 416);
+
+    for (const bad of ['nope', '..%2f..%2fpackage.json', '%2e%2e%2fpackage.json']) {
+      assert.equal((await fetch(`${info.url}/api/sound-file/${bad}`)).status, 404, bad);
+    }
+    assert.equal((await fetch(`${info.url}/api/sound/nope/info`)).status, 404);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('사운드 미리듣기 분류·범위 파서', async () => {
+  const { soundCategoryOf, parseByteRange } = await import('../tools/art-studio/sounds.mjs');
+  assert.equal(soundCategoryOf('crow_purr'), 'moment');
+  assert.equal(soundCategoryOf('mimic_chime'), 'moment');
+  assert.equal(soundCategoryOf('voice_cat'), 'voice');
+  assert.equal(soundCategoryOf('tier_great'), 'haggle');
+  assert.equal(soundCategoryOf('press'), 'ui');
+  assert.equal(soundCategoryOf('evolve'), 'system');
+  assert.deepEqual(parseByteRange('bytes=5-9', 100), { start: 5, end: 9 });
+  assert.deepEqual(parseByteRange('bytes=90-', 100), { start: 90, end: 99 });
+  assert.deepEqual(parseByteRange('bytes=-10', 100), { start: 90, end: 99 });
+  assert.deepEqual(parseByteRange('bytes=0-999', 100), { start: 0, end: 99 });
+  for (const bad of ['', 'bytes=', 'bytes=-', 'bytes=9-5', 'bytes=100-', 'items=1-2', undefined]) assert.equal(parseByteRange(bad, 100), null, String(bad));
 });

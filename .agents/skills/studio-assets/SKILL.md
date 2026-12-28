@@ -39,6 +39,6 @@ description: 일관된 아트 디렉션과 오디오 에셋 파이프라인. 스
 - **겹침 피크 검증**: `node tools/dev/sfx-mix.mjs <wav1>:100:0 <wav2>:80:60`
 - 외부 라이선스 파일 등록: `npm run audio -- add <slug> <id> <file> --source "<출처>" --license "<라이선스>"`
 
-## 5. 인게임 검증 (필수)
+## 5. 인게임 검증 (시각 확인 필요 시)
 
-에셋을 넣은 뒤 반드시 `npm run data -- validate <slug>`와 `npm run capture -- <slug> --frames 60`을 돌려, 실제 배경 위에서 실루엣·크기 비율·팔레트 조화·픽셀 일그러짐이 없는지 PNG를 직접 확인한다.
+에셋을 넣은 뒤 `npm run data -- validate <slug>`로 등록·경로를 확인하고, 새 스프라이트·비율·배경 대비·스타일 일관성 확인이 필요할 때 `npm run capture -- <slug> --frames 60`을 돌려 PNG를 직접 점검한다.

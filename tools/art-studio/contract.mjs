@@ -303,7 +303,7 @@ export function loadContract(project) {
           } else if (layerRole === 'side') {
             bucketKey = `side:${asset.width}x${asset.height}`;
             packMode = 'frames';
-          } else if (layerRole === 'face' || (layerRole === 'body' && asset.width < 96)) {
+          } else if (layerRole === 'face' || layerRole === 'body') {
             bucketKey = `portrait:${asset.width}x${asset.height}`;
             packMode = 'frames';
           } else {
@@ -728,6 +728,27 @@ export function loadContract(project) {
   const pickAsset = (id) => (id && assetsById.has(id) ? id : '');
   const defaultBuyer = buyerPacks.find((b) => b.pack === 'cat') ?? buyerPacks[0] ?? null;
 
+  const worldInfra = readCsvObjects(path.join(project.data, 'world_infra.csv'))
+    .filter((r) => r.zone)
+    .map((r) => ({
+      id: r.id || `infra_${r.zone}`,
+      zone: r.zone,
+      assetId: pickAsset(r.asset_id),
+      offsetX: Number(r.offset_x ?? 72),
+      wireX: [Number(r.wire_x1 ?? 16), Number(r.wire_x2 ?? 14), Number(r.wire_x3 ?? 14)],
+      wireY: [Number(r.wire_y1 ?? 20), Number(r.wire_y2 ?? 20), Number(r.wire_y3 ?? 36)],
+      perchX: Number(r.perch_x ?? 0),
+      perchY: Number(r.perch_y ?? 16),
+      beaconX: Number(r.beacon_x ?? 16),
+      beaconY: Number(r.beacon_y ?? 16),
+      beaconColor: r.beacon_color || '#47f4e9',
+      fxKind: r.fx_kind || '',
+      seamAssetId: pickAsset(r.seam_asset),
+    }));
+
+  const bayWidth = kvNum(stageKv, 'stage.bay_width', 180);
+  const maxBays = Math.max(1, zones.length) + 1;
+
   const stageSim = (zones.length > 0 || skyHours.length > 0 || constellations.length > 0)
     ? {
         viewport: {
@@ -748,6 +769,18 @@ export function loadContract(project) {
           groundColor: kvStr(windowKv, 'window.color.ground', '#16171d'),
           skyFallbackColor: kvStr(windowKv, 'window.color.sky', '#27324d'),
         },
+        panorama: {
+          bayWidth,
+          frontierHeight: kvNum(stageKv, 'stage.frontier_height', 18),
+          wireSagPx: kvNum(stageKv, 'stage.wire_sag_px', 11),
+          maxLockedExtraBays: 1,
+          maxBays,
+          maxWidth: maxBays * bayWidth,
+          presets: [180, 360, 540, 900, 1620],
+          poleTopWireRows: [19, 25, 32],
+          frontierWireY: [18, 18, 34],
+        },
+        worldInfra,
         sky: {
           bands: kvNum(skyKv, 'sky.bands', 6),
           starDensity: kvNum(skyKv, 'sky.star_density', 12),
@@ -788,6 +821,9 @@ export function loadContract(project) {
           nest: pickAsset(kvStr(artKv, 'art.nest', 'nest')),
           helper: pickAsset(kvStr(artKv, 'art.helper', 'helper')),
           helperCoats,
+          frontierBack: pickAsset('frontier_flat_back'),
+          frontierFront: pickAsset('frontier_flat_front'),
+          frontierBeacon: pickAsset('frontier_next_beacon'),
           defaultCrowAssetId: crowLooks[0]?.frames?.[0]?.assetId ?? '',
           defaultBuyerPack: defaultBuyer?.pack ?? '',
         },

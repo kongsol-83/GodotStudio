@@ -220,7 +220,28 @@ export function buildTemplateAseprite(project, contract, slot) {
     const bodyAsset = slot.bodyAssetId ? contract.assetsById.get(slot.bodyAssetId) : null;
     const bodyRefImg = makeImage(width, height);
     if (bodyAsset) {
-      const liveBody = getLiveImage(contract, bodyAsset.id, bodyAsset.width, bodyAsset.height);
+      let liveBody = getLiveImage(contract, bodyAsset.id, bodyAsset.width, bodyAsset.height);
+      const maxW = Math.max(1, width - offX);
+      const maxH = Math.max(1, height - offY);
+      if (liveBody.width > maxW || liveBody.height > maxH) {
+        const scale = Math.min(maxW / liveBody.width, maxH / liveBody.height);
+        const tw = Math.max(1, Math.round(liveBody.width * scale));
+        const th = Math.max(1, Math.round(liveBody.height * scale));
+        const scaled = makeImage(tw, th);
+        for (let y = 0; y < th; y++) {
+          const sy = Math.min(liveBody.height - 1, Math.floor(((y + 0.5) * liveBody.height) / th));
+          for (let x = 0; x < tw; x++) {
+            const sx = Math.min(liveBody.width - 1, Math.floor(((x + 0.5) * liveBody.width) / tw));
+            const si = (sy * liveBody.width + sx) * 4;
+            const di = (y * tw + x) * 4;
+            scaled.data[di] = liveBody.data[si];
+            scaled.data[di + 1] = liveBody.data[si + 1];
+            scaled.data[di + 2] = liveBody.data[si + 2];
+            scaled.data[di + 3] = liveBody.data[si + 3];
+          }
+        }
+        liveBody = scaled;
+      }
       blitRect(bodyRefImg, liveBody, offX, offY);
     }
 

@@ -1,0 +1,11 @@
+{
+  "name": "studio-critics",
+  "displayName": "GodotStudio Dual-Critic Directors",
+  "version": "1.0.0",
+  "description": "GodotStudio 전용 직교 2인 감독(감성·도트·시스템QA·GOTY 상용) 상설 서브에이전트 번들. 작성자 편향 없는 100점 루브릭 반려 루프와 회귀 테스트 잠금을 지원합니다.",
+  "suggestedPrompts": [
+    "이 기능 100점 목표로 끝까지 깐깐하게 검수해서 고도화해",
+    "도트 스프라이트랑 애니메이션 실기 기준으로 전수 검수하고 완벽하게 다듬어",
+    "현재 빌드 GOTY 기준으로 냉정하게 채점하고 치명적인 문제 다 고쳐"
+  ]
+}

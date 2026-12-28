@@ -23,6 +23,8 @@ description: GodotStudio 작업 라우터. 프로젝트 상태와 요청 성격�
 | 새 게임 컨셉·GDD·마일스톤 설계 | `studio-kickoff` (+ 레퍼런스 조사 시 `steam` MCP) |
 | 게임플레이 기능·물리·전투·타일맵 구현 | `studio-build` + `godot-core` + `godot-2d-gameplay` + `godot-testing` |
 | UI·HUD·연출·셰이더·카메라·사운드 폴리싱 | `studio-build` + `godot-core` + `godot-ui-polish` + `godot-testing` |
+| "100점/S급/고도화/전수 검수/GOTY 채점" 등 자연어 고품질 요청 | `studio-critic-loop` + 도메인 맞는 직교 2인 감독 자동 배치 + `godot-testing` |
+| 종합·중간 평가 HTML 리포트 (`docs/reports/` 누적 수집) | `studio-report` + 4인 감독 병렬 평가 |
 | 아트 스타일 앵커·스프라이트 정리·BGM/SFX 제작 | `studio-assets` + `godot-ui-polish`(필요 시) |
 | 밸런스 수치 조정·CD 메모 반영 | `studio-tune` |
 | Windows 패키징·용량/번역 점검 | `studio-release` |
@@ -33,6 +35,7 @@ description: GodotStudio 작업 라우터. 프로젝트 상태와 요청 성격�
 - **이동·충돌·상태기계·입력 관용(코요테/버퍼/히트스톱)**: `godot-2d-gameplay` 소유.
 - **HUD 레이아웃·트윈·셰이더·카메라·오디오 믹스**: `godot-ui-polish` 소유.
 - **헤드리스 동작 테스트·스크린샷 시각 비평**: `godot-testing` 소유.
+- **직교 2인 감독 적대적 교차검증·100점 반려 루프**: `studio-critic-loop` + `.agents/plugins/studio-critics/`(`studio-craft-director`, `studio-pixel-director`, `studio-systems-auditor`, `studio-goty-critic`) 소유.
 - **실행 중인 에디터 조작**: 연결된 `godot-ai` MCP(또는 `node tools/godot.mjs mcp-call`) 소유. 에디터가 떠 있을 때 `.tscn`/`.tres`/`project.godot`을 파일 도구로 덮지 않는다.
 
 ## 4. 외부 게임개발 스킬 확장 (`awesome-gamedev-agent-skills`)
