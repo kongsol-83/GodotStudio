@@ -15,7 +15,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_TRIAGE_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_TRIAGE_MODEL || 'gemini-3.5-flash-lite' }}
           REPO: ${{ github.repository }}
           PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
         run: |
@@ -28,7 +28,8 @@ jobs:
           const repo = process.env.REPO;
           const ghToken = process.env.GITHUB_TOKEN;
           const geminiKey = process.env.GEMINI_API_KEY || "";
-          const geminiModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+          const geminiModel = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+          let usedGeminiModel = geminiModel;
 
           const catMap = {
             crash: { prefix: "[Crash]", label: "P0-crash" },
@@ -143,26 +144,31 @@ jobs:
               `최근 로그:\n${(payload.triage_log_tail || "").slice(-3000)}`,
             ].join("\n");
 
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-            const res = await fetch(url, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                contents: [{ role: "user", parts: [{ text: prompt }] }],
-                generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
-              }),
-            });
-            if (!res.ok) {
-              console.warn("Gemini triage failed:", res.status, await res.text());
-              return null;
+            const candidates = [...new Set([geminiModel, "gemini-3.5-flash-lite", "gemini-3.5-flash"])];
+            for (const model of candidates) {
+              const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+              const res = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  contents: [{ role: "user", parts: [{ text: prompt }] }],
+                  generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
+                }),
+              });
+              if (!res.ok) {
+                console.warn(`Gemini triage (${model}) failed:`, res.status, await res.text());
+                continue;
+              }
+              const data = await res.json();
+              const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+              try {
+                usedGeminiModel = model;
+                return JSON.parse(txt);
+              } catch {
+                console.warn(`Gemini triage (${model}) returned non-JSON:`, txt.slice(0, 200));
+              }
             }
-            const data = await res.json();
-            const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-            try {
-              return JSON.parse(txt);
-            } catch {
-              return null;
-            }
+            return null;
           }
 
           (async () => {
@@ -191,7 +197,7 @@ jobs:
                 ? triage.likely_causes.map((c) => `- ${c}`).join("\n")
                 : "-";
               const commentBody = [
-                `### 🤖 Gemini 자동 트리아지 (\`${geminiModel}\`)`,
+                `### 🤖 Gemini 자동 트리아지 (\`${usedGeminiModel}\`)`,
                 "",
                 `- **요약**: ${triage.summary_ko || "-"}`,
                 `- **심각도**: \`${triage.severity || "-"}\` · **추정 영역**: \`${triage.suspected_area || "-"}\``,
