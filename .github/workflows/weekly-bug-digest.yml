@@ -1,0 +1,201 @@
+name: Weekly Bug & Feedback Digest (Fri 18:00 KST)
+
+on:
+  schedule:
+    # UTC 매주 금요일 09:00 = 한국 시각(KST, UTC+9) 매주 금요일 18:00
+    - cron: '0 9 * * 5'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: '집계 기간 (일 단위, 기본 7일)'
+        required: false
+        default: '7'
+
+permissions:
+  issues: write
+
+jobs:
+  weekly-digest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Aggregate Weekly Reports & Run Gemini Summary
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_TRIAGE_MODEL || 'gemini-3.5-flash-lite' }}
+          REPO: ${{ github.repository }}
+          DAYS: ${{ github.event.inputs.days || '7' }}
+        run: |
+          node <<'EOF'
+          const repo = process.env.REPO;
+          const ghToken = process.env.GITHUB_TOKEN;
+          const geminiKey = process.env.GEMINI_API_KEY || "";
+          const geminiModel = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+          const days = Math.max(1, Math.min(90, Number(process.env.DAYS || "7") || 7));
+
+          const nowMs = Date.now();
+          const sinceIso = new Date(nowMs - days * 86400 * 1000).toISOString();
+          const kstDate = new Date(nowMs + 9 * 3600 * 1000).toISOString().slice(0, 10);
+
+          async function ghApi(path, method = "GET", body = null) {
+            const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
+              method,
+              headers: {
+                Authorization: `Bearer ${ghToken}`,
+                Accept: "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+              },
+              body: body ? JSON.stringify(body) : undefined,
+            });
+            if (!res.ok) {
+              throw new Error(`GitHub API ${method} ${path} failed (${res.status}): ${await res.text()}`);
+            }
+            return res.json();
+          }
+
+          async function ensureLabel(name, color, description) {
+            try {
+              await ghApi("/labels", "POST", { name, color, description });
+            } catch {
+              // already exists
+            }
+          }
+
+          function classify(issue) {
+            const labels = (issue.labels || []).map((l) => String(l.name || "").toLowerCase());
+            if (labels.includes("p0-crash") || String(issue.title || "").startsWith("[Crash]")) return "crash";
+            if (labels.includes("localization") || String(issue.title || "").startsWith("[L10n]")) return "l10n";
+            if (labels.includes("feedback") || String(issue.title || "").startsWith("[Idea]")) return "suggestion";
+            return "bug";
+          }
+
+          function extractDriveUrl(body) {
+            const m = String(body || "").match(/https:\/\/drive\.google\.com\/file\/d\/[A-Za-z0-9_-]+\/view[^\s)]*/);
+            return m ? m[0] : "";
+          }
+
+          async function runGeminiWeeklySummary(items) {
+            if (!geminiKey || items.length === 0) return null;
+            const compact = items.map((it) => ({
+              number: it.number,
+              cat: it.cat,
+              state: it.state,
+              title: it.title,
+              labels: it.labels,
+              excerpt: it.excerpt,
+            }));
+            const prompt = [
+              "당신은 Godot 4.7 2D 게임 '까마-디(crow-hoard)'의 리드 QA/프로듀서입니다.",
+              `지난 ${days}일간 접수된 플레이어 버그·크래시·피드백 이슈 목록을 분석해 주간 합산 브리핑을 JSON으로만 작성하세요.`,
+              '스키마: {"headline":"이번 주 한 줄 핵심 결론","top_priorities":["최우선 수정 1 (#번호 포함)","최우선 수정 2"],"patterns":["반복/공통 패턴 1"],"quick_wins":["빠르게 처리할 수 있는 가벼운 항목 1"]}',
+              "",
+              JSON.stringify(compact),
+            ].join("\n");
+
+            const candidates = [...new Set([geminiModel, "gemini-3.5-flash-lite", "gemini-3.5-flash"])];
+            for (const model of candidates) {
+              const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+              const res = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  contents: [{ role: "user", parts: [{ text: prompt }] }],
+                  generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
+                }),
+              });
+              if (!res.ok) {
+                console.warn(`Gemini weekly (${model}) failed:`, res.status, await res.text());
+                continue;
+              }
+              const data = await res.json();
+              const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+              try {
+                return { model, data: JSON.parse(txt) };
+              } catch {
+                console.warn(`Gemini weekly (${model}) non-JSON:`, txt.slice(0, 200));
+              }
+            }
+            return null;
+          }
+
+          (async () => {
+            const raw = await ghApi(`/issues?state=all&since=${encodeURIComponent(sinceIso)}&per_page=100`);
+            const reportLabels = new Set(["p0-crash", "bug-report", "feedback", "localization"]);
+            const filtered = [];
+            for (const iss of raw) {
+              if (iss.pull_request) continue;
+              const lnames = (iss.labels || []).map((l) => String(l.name || "").toLowerCase());
+              if (lnames.includes("weekly-digest")) continue;
+              const createdMs = Date.parse(iss.created_at || "");
+              if (!Number.isFinite(createdMs) || createdMs < nowMs - days * 86400 * 1000) continue;
+              const isGameReport = lnames.some((n) => reportLabels.has(n)) || /^\[(Crash|Bug|Idea|L10n)\]/.test(iss.title || "");
+              if (!isGameReport) continue;
+              filtered.push({
+                number: iss.number,
+                url: iss.html_url,
+                state: iss.state,
+                cat: classify(iss),
+                title: iss.title,
+                labels: lnames,
+                drive: extractDriveUrl(iss.body),
+                excerpt: String(iss.body || "").slice(0, 420),
+              });
+            }
+
+            const counts = { crash: 0, bug: 0, l10n: 0, suggestion: 0 };
+            for (const it of filtered) counts[it.cat] = (counts[it.cat] || 0) + 1;
+
+            const summary = await runGeminiWeeklySummary(filtered);
+            const lines = [
+              `## 까마-디 주간 버그·피드백 합산 리포트 (${kstDate} 18:00 KST 기준)`,
+              "",
+              `- **집계 기간**: 최근 ${days}일 (\`${sinceIso.slice(0, 10)}\` ~ \`${kstDate}\`)`,
+              `- **총 접수 건수**: **${filtered.length}건** (크래시 ${counts.crash} · 버그 ${counts.bug} · 번역 ${counts.l10n} · 건의 ${counts.suggestion})`,
+              "",
+            ];
+
+            if (summary?.data) {
+              const d = summary.data;
+              lines.push(`### 🤖 Gemini 주간 브리핑 (\`${summary.model}\`)`, "");
+              lines.push(`> **${d.headline || "-"}**`, "");
+              if (Array.isArray(d.top_priorities) && d.top_priorities.length) {
+                lines.push("**최우선 수정 권장**", ...d.top_priorities.map((x) => `- ${x}`), "");
+              }
+              if (Array.isArray(d.patterns) && d.patterns.length) {
+                lines.push("**반복·공통 패턴**", ...d.patterns.map((x) => `- ${x}`), "");
+              }
+              if (Array.isArray(d.quick_wins) && d.quick_wins.length) {
+                lines.push("**빠른 개선(Quick Wins)**", ...d.quick_wins.map((x) => `- ${x}`), "");
+              }
+            }
+
+            if (filtered.length === 0) {
+              lines.push("이번 주 새롭게 접수된 플레이어 버그·피드백 리포트가 없습니다.");
+            } else {
+              lines.push(
+                "### 접수 목록 (원본 복호화가 필요하면 Drive 링크를 Antigravity에 붙여넣으세요)",
+                "",
+                "| # | 유형 | 상태 | 제목 | 암호화 번들 |",
+                "| --- | --- | --- | --- | --- |"
+              );
+              const order = { crash: 0, bug: 1, l10n: 2, suggestion: 3 };
+              filtered.sort((a, b) => (order[a.cat] ?? 9) - (order[b.cat] ?? 9) || b.number - a.number);
+              for (const it of filtered) {
+                const driveCell = it.drive ? `[Drive 번들](${it.drive})` : "-";
+                lines.push(`| #${it.number} | \`${it.cat}\` | ${it.state} | ${it.title.replace(/\|/g, "\\|")} | ${driveCell} |`);
+              }
+            }
+
+            await ensureLabel("weekly-digest", "fdd636", "Weekly Friday 18:00 KST aggregated bug digest");
+            const issue = await ghApi("/issues", "POST", {
+              title: `[주간 리포트] ${kstDate} 버그·피드백 합산 (${filtered.length}건)`,
+              body: lines.join("\n"),
+              labels: ["weekly-digest"],
+            });
+            console.log(`Created weekly digest issue #${issue.number}: ${issue.html_url}`);
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF

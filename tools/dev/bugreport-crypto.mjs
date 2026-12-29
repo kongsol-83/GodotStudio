@@ -18,6 +18,7 @@ function usage() {
   console.log(`Usage:
   node tools/dev/bugreport-crypto.mjs keygen <slug> [--force]
   node tools/dev/bugreport-crypto.mjs unpack <slug> <input_path_or_b64> [--out <dir>] [--key <priv.pem>]
+  node tools/dev/bugreport-crypto.mjs digest <slug> [--all] [--write-md] [--mark-seen]
   node tools/dev/bugreport-crypto.mjs pack-test <slug> <json_path>`);
 }
 
@@ -289,6 +290,112 @@ function cmdPackTest(slug, jsonPath) {
   process.stdout.write(encryptReportPayload(payload, pubPem));
 }
 
+function cmdDigest(slug, includeAll, writeMd, markSeen) {
+  const studioDir = path.join(projectDir(slug), ".studio");
+  const unpackedRoot = path.join(studioDir, "reports-unpacked");
+  const statePath = path.join(studioDir, "bug-triage-state.json");
+  let state = { seen_ids: [], last_digest_utc: "" };
+  if (fs.existsSync(statePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (parsed && Array.isArray(parsed.seen_ids)) state = parsed;
+    } catch {
+      // ignore corrupted state
+    }
+  }
+  const seenSet = new Set(state.seen_ids);
+  const items = [];
+  if (fs.existsSync(unpackedRoot)) {
+    for (const entry of fs.readdirSync(unpackedRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.join(unpackedRoot, entry.name);
+      const metaPath = path.join(dir, "meta.json");
+      if (!fs.existsSync(metaPath)) continue;
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+        const rid = String(meta.report_id || entry.name);
+        if (!includeAll && seenSet.has(rid)) continue;
+        const hasCrash = fs.existsSync(path.join(dir, "crash_report.json"));
+        const hasSave = fs.existsSync(path.join(dir, "save.json"));
+        const hasLog = fs.existsSync(path.join(dir, "godot.log"));
+        const hasShot = fs.existsSync(path.join(dir, "screenshot.png"));
+        items.push({
+          report_id: rid,
+          created_utc: String(meta.created_utc || ""),
+          category: hasCrash ? "crash" : String(meta.category || "bug"),
+          title: String(meta.title || ""),
+          description: String(meta.description || ""),
+          zone: String(meta.state?.zone || ""),
+          form: String(meta.state?.form || ""),
+          app_version: String(meta.env?.app_version || ""),
+          locale: String(meta.env?.locale || ""),
+          has_crash: hasCrash,
+          has_save: hasSave,
+          has_log: hasLog,
+          has_shot: hasShot,
+          dir: path.relative(ROOT, dir).replace(/\\/g, "/"),
+        });
+      } catch {
+        // skip unreadable entry
+      }
+    }
+  }
+  items.sort((a, b) => String(b.created_utc).localeCompare(String(a.created_utc)));
+
+  const counts = { crash: 0, bug: 0, l10n: 0, suggestion: 0, other: 0 };
+  for (const it of items) {
+    if (it.category in counts) counts[it.category] += 1;
+    else counts.other += 1;
+  }
+
+  let mdOutPath = "";
+  if (writeMd) {
+    const kstNow = new Date(Date.now() + 9 * 3600 * 1000);
+    const dateStr = kstNow.toISOString().slice(0, 10);
+    const reportsDir = path.join(projectDir(slug), "docs", "reports");
+    fs.mkdirSync(reportsDir, { recursive: true });
+    mdOutPath = path.join(reportsDir, `weekly-bugs-${dateStr}.md`);
+    const lines = [
+      `# ${slug} 주간 버그·피드백 합산 리포트 (${dateStr} KST)`,
+      "",
+      `- **신규 집계 건수**: 총 **${items.length}건** (크래시 ${counts.crash} · 버그 ${counts.bug} · 번역 ${counts.l10n} · 건의 ${counts.suggestion})`,
+      `- **직전 집계 시각**: ${state.last_digest_utc || "최초 집계"}`,
+      "",
+    ];
+    if (items.length === 0) {
+      lines.push("이번 주 새롭게 접수된 미처리 리포트가 없습니다.");
+    } else {
+      lines.push("| ID | 유형 | 제목 | 구역/진화 | 첨부 | 복호화 경로 |", "| --- | --- | --- | --- | --- | --- |");
+      for (const it of items) {
+        const att = [it.has_crash ? "크래시" : "", it.has_save ? "세이브" : "", it.has_log ? "로그" : "", it.has_shot ? "스샷" : ""].filter(Boolean).join("/");
+        lines.push(`| \`${it.report_id}\` | \`${it.category}\` | ${it.title.replace(/\|/g, "\\|")} | ${it.zone}/${it.form} | ${att || "-"} | \`${it.dir}\` |`);
+      }
+      lines.push("", "## 상세 요약");
+      for (const it of items) {
+        lines.push("", `### [${it.category.toUpperCase()}] ${it.title} (\`${it.report_id}\`)`, `- 시각: \`${it.created_utc}\` · 버전: \`${it.app_version}\` · 언어: \`${it.locale}\` · 상태: \`${it.zone}\` / \`${it.form}\``, `- 내용: ${it.description || "(없음)"}`);
+      }
+    }
+    fs.writeFileSync(mdOutPath, lines.join("\n") + "\n", "utf8");
+  }
+
+  if (markSeen) {
+    for (const it of items) seenSet.add(it.report_id);
+    state.seen_ids = [...seenSet];
+    state.last_digest_utc = new Date().toISOString();
+    fs.mkdirSync(studioDir, { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n", "utf8");
+  }
+
+  console.log(JSON.stringify({
+    status: "ok",
+    total_new: items.length,
+    counts,
+    markdown: mdOutPath ? path.relative(ROOT, mdOutPath).replace(/\\/g, "/") : "",
+    marked_seen: markSeen,
+    items,
+  }, null, 2));
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 if (isMain) {
   const args = process.argv.slice(2);
@@ -311,6 +418,8 @@ if (isMain) {
       process.exit(1);
     }
     cmdUnpack(slug, inputArg, flagVal("--out"), flagVal("--key"));
+  } else if (cmd === "digest") {
+    cmdDigest(slug, args.includes("--all"), args.includes("--write-md"), args.includes("--mark-seen"));
   } else if (cmd === "pack-test") {
     const jsonPath = args[2];
     if (!jsonPath) {
