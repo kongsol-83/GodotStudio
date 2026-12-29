@@ -1,0 +1,205 @@
+name: Game Bug Report & Gemini Triage
+
+on:
+  repository_dispatch:
+    types: [game_bug_report]
+
+permissions:
+  issues: write
+
+jobs:
+  triage-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub Issue & Run Gemini Triage
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_TRIAGE_MODEL || 'gemini-2.5-flash' }}
+          REPO: ${{ github.repository }}
+          PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+        run: |
+          node <<'EOF'
+          const payload = JSON.parse(process.env.PAYLOAD_JSON || "{}");
+          const repo = process.env.REPO;
+          const ghToken = process.env.GITHUB_TOKEN;
+          const geminiKey = process.env.GEMINI_API_KEY || "";
+          const geminiModel = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+
+          const catMap = {
+            crash: { prefix: "[Crash]", label: "P0-crash" },
+            bug: { prefix: "[Bug]", label: "bug-report" },
+            suggestion: { prefix: "[Idea]", label: "feedback" },
+            l10n: { prefix: "[L10n]", label: "localization" },
+          };
+          const effectiveCat = payload.is_crash ? "crash" : (payload.category || "bug");
+          const catInfo = catMap[effectiveCat] || catMap.bug;
+          const reportId = payload.report_id || `CR-${Date.now()}`;
+          const rawTitle = (payload.title || "").trim() || (payload.description || "").trim().slice(0, 48) || "Player Report";
+          const issueTitle = `${catInfo.prefix} ${rawTitle} (${reportId})`;
+
+          const env = payload.env || {};
+          const st = payload.state || {};
+          const lines = [
+            `### 플레이어 리포트 (\`${reportId}\`)`,
+            "",
+            `- **유형**: \`${payload.category || "bug"}\``,
+            `- **접수 시각 (UTC)**: \`${payload.created_utc || ""}\``,
+            "",
+            "#### 상세 내용",
+            "",
+            payload.description ? payload.description : "_(내용 없음)_",
+            "",
+            "#### 실행 환경 & 게임 상태 요약",
+            "| 항목 | 값 |",
+            "| --- | --- |",
+            `| 앱 / 엔진 | \`${env.app_version || "-"}\` / Godot \`${env.godot_version || "-"}\` |`,
+            `| OS / 화면 | \`${env.os || "-"}\` / \`${env.screen || "-"}\` (창 \`${env.window || "-"}\`, 배율 \`${env.pixel_scale || "-"}x\`) |`,
+            `| 언어 / 빌드 | \`${env.locale || "-"}\` / release=\`${env.release_build}\` |`,
+            `| 구역 / 진화 / MBTI | \`${st.zone || "-"}\` (해금 ${st.opened_count ?? "-"}개) / \`${st.form || "-"}\` / \`${st.mbti || "-"}\` |`,
+            `| 재화 / 선반 / 조수·동료 | \`${st.money ?? "-"}\` / 선반 ${st.shelf_count ?? "-"} / 조수 Lv.${st.helper_level ?? "-"} · 동료 ${st.companions_count ?? "-"} |`,
+            `| 첨부 동의 | 세이브·설정=\`${Boolean(payload.has_save)}\` · 로그=\`${Boolean(payload.has_log)}\` · 스샷=\`${Boolean(payload.has_screenshot)}\` |`,
+            "",
+          ];
+
+          if (payload.drive_bundle_url || payload.drive_shot_url) {
+            lines.push("#### 암호화 진단 번들 (Google Drive 비공개 아카이브)");
+            if (payload.drive_bundle_url) {
+              lines.push(`- **암호화 번들 (\`${reportId}.crowdiag.txt\`)**: ${payload.drive_bundle_url}`);
+            }
+            if (payload.drive_shot_url) {
+              lines.push(`- **스크린샷 (\`${reportId}.png\`)**: ${payload.drive_shot_url}`);
+            }
+            lines.push("", "복호화 명령 (개발자 PC):", "```bash", `npm run bugreport -- unpack crow-hoard <다운로드한_${reportId}.crowdiag.txt>`, "```", "");
+          }
+
+          if (payload.crash_summary && typeof payload.crash_summary === "object") {
+            const cs = payload.crash_summary;
+            const prevSt = cs.prev_state || {};
+            const evList = Array.isArray(cs.recent_events)
+              ? cs.recent_events.map((e) => `\`${e.t || ""}\` ${e.ev || ""}`).join("\n")
+              : "";
+            lines.push(
+              "#### 크래시 자동 감지 요약",
+              `- **이전 세션 ID**: \`${cs.prev_session_id || "-"}\``,
+              `- **시작 ~ 마지막 생존 시각 (UTC)**: \`${cs.started_utc || "-"}\` ~ \`${cs.last_heartbeat_utc || "-"}\``,
+              `- **크래시 직전 상태**: 구역 \`${prevSt.zone || "-"}\` / 진화 \`${prevSt.form || "-"}\` / 실시간 에러 \`${cs.error_count ?? 0}\`건`,
+              ""
+            );
+            if (evList) {
+              lines.push("<details><summary>크래시 직전 이벤트 타임라인</summary>", "", evList, "", "</details>", "");
+            }
+          }
+
+          if (payload.triage_log_tail) {
+            lines.push("<details><summary>최근 Godot 로그 꼬리 (경로 익명화)</summary>", "", "```text", payload.triage_log_tail, "```", "</details>", "");
+          }
+
+          if (payload.inline_bundle) {
+            lines.push("<details><summary>E2E 암호화 번들 텍스트 (개인키로만 복호화 가능)</summary>", "", "```text", payload.inline_bundle, "```", "</details>", "");
+          }
+
+          async function ghApi(path, method, body) {
+            const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
+              method,
+              headers: {
+                Authorization: `Bearer ${ghToken}`,
+                Accept: "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+              },
+              body: body ? JSON.stringify(body) : undefined,
+            });
+            if (!res.ok) {
+              throw new Error(`GitHub API ${method} ${path} failed (${res.status}): ${await res.text()}`);
+            }
+            return res.json();
+          }
+
+          async function ensureLabel(name, color, description) {
+            try {
+              await ghApi("/labels", "POST", { name, color, description });
+            } catch {
+              // already exists
+            }
+          }
+
+          async function runGeminiTriage() {
+            if (!geminiKey) return null;
+            const prompt = [
+              "당신은 Godot 4.7 2D 데스크톱 펫·방치형 게임 '까마-디(crow-hoard)'의 QA 트리아지 엔지니어입니다.",
+              "아래 플레이어 리포트를 분석해 JSON으로만 답하세요.",
+              '스키마: {"summary_ko":"한국어 2~3줄 핵심 요약(외국어면 번역 포함)","severity":"P0-crash|P1-blocker|P2-ux|enhancement","suspected_area":"crow|sidebar|haggle|save|sky|ui|audio|l10n|other","likely_causes":["추정 원인 1","추정 원인 2"],"next_check":"개발자가 가장 먼저 확인할 파일/지점 1줄"}',
+              "",
+              `카테고리: ${payload.category}`,
+              `제목: ${payload.title || ""}`,
+              `내용: ${payload.description || ""}`,
+              `환경: ${JSON.stringify(env)}`,
+              `상태: ${JSON.stringify(st)}`,
+              `최근 로그:\n${(payload.triage_log_tail || "").slice(-3000)}`,
+            ].join("\n");
+
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+            const res = await fetch(url, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{ role: "user", parts: [{ text: prompt }] }],
+                generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
+              }),
+            });
+            if (!res.ok) {
+              console.warn("Gemini triage failed:", res.status, await res.text());
+              return null;
+            }
+            const data = await res.json();
+            const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+            try {
+              return JSON.parse(txt);
+            } catch {
+              return null;
+            }
+          }
+
+          (async () => {
+            await ensureLabel(catInfo.label, "47f4e9", "Player in-game report");
+            const triage = await runGeminiTriage();
+            const labels = [catInfo.label];
+            if (triage?.severity) {
+              await ensureLabel(triage.severity, triage.severity.startsWith("P0") ? "e11d48" : "f59e0b", "Gemini auto severity");
+              labels.push(triage.severity);
+            }
+            if (triage?.suspected_area) {
+              const areaLabel = `area:${triage.suspected_area}`;
+              await ensureLabel(areaLabel, "6366f1", "Gemini suspected area");
+              labels.push(areaLabel);
+            }
+
+            const issue = await ghApi("/issues", "POST", {
+              title: issueTitle,
+              body: lines.join("\n"),
+              labels: [...new Set(labels)],
+            });
+            console.log(`Created issue #${issue.number}: ${issue.html_url}`);
+
+            if (triage) {
+              const causes = Array.isArray(triage.likely_causes)
+                ? triage.likely_causes.map((c) => `- ${c}`).join("\n")
+                : "-";
+              const commentBody = [
+                `### 🤖 Gemini 자동 트리아지 (\`${geminiModel}\`)`,
+                "",
+                `- **요약**: ${triage.summary_ko || "-"}`,
+                `- **심각도**: \`${triage.severity || "-"}\` · **추정 영역**: \`${triage.suspected_area || "-"}\``,
+                `- **1차 확인 포인트**: ${triage.next_check || "-"}`,
+                "",
+                "**추정 원인 후보**",
+                causes,
+              ].join("\n");
+              await ghApi(`/issues/${issue.number}/comments`, "POST", { body: commentBody });
+            }
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
