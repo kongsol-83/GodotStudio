@@ -82,25 +82,32 @@ function doPost(e) {
       });
     }
 
+    // GitHub repository_dispatch 의 client_payload 는 최상위 속성 최대 10개 제한이 있어 3개 객체로 묶어 전송한다
     var dispatchPayload = {
       event_type: "game_bug_report",
       client_payload: {
-        report_id: reportId,
-        created_utc: String(body.created_utc || new Date().toISOString()),
-        category: String(body.category || "bug"),
-        title: String(body.title || "").slice(0, 120),
-        description: String(body.description || "").slice(0, 2000),
-        env: body.env || {},
-        state: body.state || {},
-        has_save: Boolean(body.has_save),
-        has_log: Boolean(body.has_log),
-        has_screenshot: Boolean(body.has_screenshot),
-        is_crash: Boolean(body.is_crash),
-        crash_summary: body.crash_summary || null,
-        triage_log_tail: String(body.triage_log_tail || "").slice(-8000),
-        drive_bundle_url: driveBundleUrl,
-        drive_shot_url: driveShotUrl,
-        inline_bundle: (encBundle.length > 0 && encBundle.length <= MAX_INLINE_BUNDLE) ? encBundle : "",
+        meta: {
+          report_id: reportId,
+          created_utc: String(body.created_utc || new Date().toISOString()),
+          category: String(body.category || "bug"),
+          is_crash: Boolean(body.is_crash),
+          title: String(body.title || "").slice(0, 120),
+          description: String(body.description || "").slice(0, 2000),
+          has_save: Boolean(body.has_save),
+          has_log: Boolean(body.has_log),
+          has_screenshot: Boolean(body.has_screenshot),
+        },
+        context: {
+          env: body.env || {},
+          state: body.state || {},
+          crash_summary: body.crash_summary || null,
+        },
+        attachments: {
+          drive_bundle_url: driveBundleUrl,
+          drive_shot_url: driveShotUrl,
+          triage_log_tail: String(body.triage_log_tail || "").slice(-8000),
+          inline_bundle: (encBundle.length > 0 && encBundle.length <= MAX_INLINE_BUNDLE) ? encBundle : "",
+        },
       },
     };
 

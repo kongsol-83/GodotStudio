@@ -20,7 +20,11 @@ jobs:
           PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
         run: |
           node <<'EOF'
-          const payload = JSON.parse(process.env.PAYLOAD_JSON || "{}");
+          const rawPayload = JSON.parse(process.env.PAYLOAD_JSON || "{}");
+          // Support both compact 3-key payload (meta/context/attachments, <=10 GitHub dispatch limit) and legacy flat payload
+          const payload = (rawPayload.meta || rawPayload.context || rawPayload.attachments)
+            ? { ...(rawPayload.meta || {}), ...(rawPayload.context || {}), ...(rawPayload.attachments || {}) }
+            : rawPayload;
           const repo = process.env.REPO;
           const ghToken = process.env.GITHUB_TOKEN;
           const geminiKey = process.env.GEMINI_API_KEY || "";
