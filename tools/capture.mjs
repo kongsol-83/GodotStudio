@@ -19,6 +19,7 @@ const VALID_MODES = new Set([
   'ux_overhaul',
   'merchant_shop',
   'zone_poles',
+  'street_cat_life',
 ]);
 
 const { positional, flags } = parseArgs();
