@@ -328,6 +328,9 @@ async function build([slug], flags) {
       licenses.push(item.name);
     }
   }
+  if (release) {
+    log(`다음 단계 (Steam 패치노트 자동 작성): npm run patchnotes -- ${slug}${demo ? ' --demo' : ''}`);
+  }
   emit({ exe: rel(exe), release, demo, signed: shouldSign, signatures, files: readdirSync(out), licenses, demoStrip: demoStripReport, errors });
 }
 

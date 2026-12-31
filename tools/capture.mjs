@@ -20,6 +20,7 @@ const VALID_MODES = new Set([
   'merchant_shop',
   'zone_poles',
   'street_cat_life',
+  'real_weather',
 ]);
 
 const { positional, flags } = parseArgs();
