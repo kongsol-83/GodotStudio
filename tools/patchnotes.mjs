@@ -119,6 +119,7 @@ const notes = apiKey
       version,
       dateStr,
       categorized,
+      pushLogs,
     });
 
 const meta = {

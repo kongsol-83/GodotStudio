@@ -212,6 +212,26 @@ export function categorizeCommits(commits, { demo = false } = {}) {
   return { features, improvements, fixes, skipped };
 }
 
+function splitPushLogClauses(summary) {
+  const clean = String(summary ?? '').replace(/\.$/, '').trim();
+  if (!clean) return [];
+  const out = [];
+  let cur = '';
+  let depth = 0;
+  for (const ch of clean) {
+    if (ch === '(' || ch === '[' || ch === '「') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '」') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out.filter((s) => !/(워크플로|\.yml|push-log|테스트)/i.test(s));
+}
+
 export function buildDeterministicNotes({
   gameName = 'Crow-Coded',
   gameNameKo = '까마-디',
@@ -219,9 +239,43 @@ export function buildDeterministicNotes({
   version = '',
   dateStr = new Date().toISOString().slice(0, 10),
   categorized,
+  pushLogs = [],
 }) {
   const isDemo = channel === 'demo';
   const verTag = version ? ` ${version}` : ` (${dateStr})`;
+  let features = categorized.features.map((x) => ({ ko: x.ko, en: x.en }));
+  let improvements = categorized.improvements.map((x) => ({ ko: x.ko, en: x.en }));
+  let fixes = categorized.fixes.map((x) => ({ ko: x.ko, en: x.en }));
+
+  // 로컬 오프라인(규칙 기반) 시 커밋 제목이 영문 위주이고 push-log.md에 한국어 요약이 있으면 한국어 항목을 자동 보강한다
+  const allItems = [...features, ...improvements, ...fixes];
+  const hasHangulCommit = allItems.some((it) => /[가-힣]/.test(it.ko));
+  if (!hasHangulCommit && pushLogs.length > 0) {
+    const koFeatures = [];
+    const koImprovements = [];
+    const koFixes = [];
+    for (const clause of splitPushLogClauses(pushLogs[0].summary)) {
+      if (/(버그|수정|끊김|깜빡임|순간이동|제거)/.test(clause)) koFixes.push(clause);
+      else if (/(추가|반영|지원|분기|독립성)/.test(clause)) koFeatures.push(clause);
+      else koImprovements.push(clause);
+    }
+    if (koFeatures.length + koImprovements.length + koFixes.length > 0) {
+      const mergeLang = (koArr, enArr) => {
+        const len = Math.max(koArr.length, enArr.length);
+        const res = [];
+        for (let i = 0; i < len; i++) {
+          const ko = koArr[i] ?? '';
+          const en = enArr[i]?.en ?? '';
+          if (ko || en) res.push({ ko, en });
+        }
+        return res;
+      };
+      features = mergeLang(koFeatures, features);
+      improvements = mergeLang(koImprovements, improvements);
+      fixes = mergeLang(koFixes, fixes);
+    }
+  }
+
   return {
     title_ko: `${gameNameKo}${isDemo ? ' 데모' : ''} 업데이트${verTag}`,
     title_en: `${gameName}${isDemo ? ' Demo' : ''} Update${verTag}`,
@@ -231,9 +285,9 @@ export function buildDeterministicNotes({
     intro_en: isDemo
       ? 'Thank you for playing the Crow-Coded Demo! Here is what is new and improved in this update.'
       : 'Thank you for playing Crow-Coded! Here are the highlights of this update.',
-    features: categorized.features.map((x) => ({ ko: x.ko, en: x.en })),
-    improvements: categorized.improvements.map((x) => ({ ko: x.ko, en: x.en })),
-    fixes: categorized.fixes.map((x) => ({ ko: x.ko, en: x.en })),
+    features,
+    improvements,
+    fixes,
     aiRefined: false,
     model: 'rule-based',
   };
@@ -251,7 +305,7 @@ export async function refineNotesWithGemini({
   pushLogs = [],
   categorized,
 }) {
-  const fallback = buildDeterministicNotes({ gameName, gameNameKo, channel, version, dateStr, categorized });
+  const fallback = buildDeterministicNotes({ gameName, gameNameKo, channel, version, dateStr, categorized, pushLogs });
   if (!apiKey) return fallback;
 
   const isDemo = channel === 'demo';
@@ -351,12 +405,10 @@ export function renderSteamBBCode(notes, lang = 'ko', { buildId = '', version = 
   if (intro) out.push(intro, '');
 
   const pushSec = (heading, items) => {
-    if (!items?.length) return;
+    const lines = (items ?? []).map((item) => (isKo ? item.ko : item.en) || '').filter(Boolean);
+    if (!lines.length) return;
     out.push(`[h3]${heading}[/h3]`, '[list]');
-    for (const item of items) {
-      const line = (isKo ? item.ko : item.en) || item.ko || item.en;
-      if (line) out.push(`[*] ${line}`);
-    }
+    for (const line of lines) out.push(`[*] ${line}`);
     out.push('[/list]', '');
   };
 
