@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
@@ -454,3 +455,162 @@ export function renderArchiveMarkdown(notes, meta = {}) {
   );
   return lines.join('\n');
 }
+
+export function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+export function ensureDemoZip(projectRoot, slug) {
+  const buildDir = path.join(projectRoot, 'build', 'windows-demo');
+  const zipName = `${slug}-demo-win64.zip`;
+  const zipPath = path.join(projectRoot, 'build', zipName);
+  const exePath = path.join(buildDir, `${slug}-demo.exe`);
+
+  const needsPack =
+    existsSync(buildDir) &&
+    (!existsSync(zipPath) || (existsSync(exePath) && statSync(exePath).mtimeMs > statSync(zipPath).mtimeMs));
+
+  if (needsPack) {
+    if (existsSync(zipPath)) rmSync(zipPath, { force: true });
+    if (process.platform === 'win32') {
+      execFileSync(
+        'pwsh',
+        [
+          '-NoProfile',
+          '-Command',
+          `Compress-Archive -Path '${buildDir.replace(/'/g, "''")}\\*' -DestinationPath '${zipPath.replace(/'/g, "''")}' -CompressionLevel Optimal`,
+        ],
+        { stdio: 'ignore' },
+      );
+    } else {
+      execFileSync('zip', ['-rq', zipPath, '.'], { cwd: buildDir, stdio: 'ignore' });
+    }
+  }
+  if (!existsSync(zipPath)) {
+    throw new Error(`데모 ZIP을 찾을 수 없습니다: ${zipPath} (먼저 npm run export -- build ${slug} --release --demo 실행 필요)`);
+  }
+  const sizeBytes = statSync(zipPath).size;
+  return {
+    zipPath,
+    zipName,
+    sizeMB: (sizeBytes / (1024 * 1024)).toFixed(2),
+    sha256: sha256File(zipPath),
+  };
+}
+
+export function renderDemoBuildReadme({
+  gameTitle = 'Demo',
+  slug = 'game',
+  sourceCommit = '',
+  version = '',
+  zipName = '',
+  sizeMB = '0.00',
+  sha256 = '',
+  summaryLines = [],
+}) {
+  const exeName = `${slug}-demo.exe`;
+  const fixesText = summaryLines.length ? summaryLines.join(', ') : 'Latest demo update';
+  return [
+    `# ${gameTitle} Steam Next Fest Demo Build`,
+    '',
+    `- Source Commit: \`${sourceCommit}\``,
+    ...(version ? [`- Release Tag / Version: \`${version}\``] : []),
+    `- Archive: \`${zipName}\` (${sizeMB} MB)`,
+    `- SHA-256: \`${sha256}\``,
+    '- Flags: `studio_release,studio_demo` (1-zone Alley + Lv.2 Cyber Chip + Lv.3 Mystery Silhouette Teaser + Physically Stripped Full-Game Assets + Isolated Demo Save & Lossless Full-Game Carryover)',
+    `- Latest Fixes: ${fixesText}`,
+    '',
+    '## Steam Patch Notes (Copy-Paste Ready)',
+    '- Korean (한국어): `PATCH_NOTES_KO.txt`',
+    '- English: `PATCH_NOTES_EN.txt`',
+    '- Steamworks: After **Set Build Live** on `default` branch, click **Post Patch Notes** and paste `PATCH_NOTES_KO.txt` / `PATCH_NOTES_EN.txt` into each language tab.',
+    '',
+    '## Run',
+    `1. Extract \`${zipName}\``,
+    `2. Run \`${exeName}\``,
+    '',
+  ].join('\n');
+}
+
+export function syncDemoBuildBranch({
+  repoDir,
+  projectRoot,
+  studioDir,
+  gameTitle = '',
+  slug,
+  branch = 'demo-build',
+  sourceCommit = '',
+  version = '',
+  bbKo = '',
+  bbEn = '',
+  summaryLines = [],
+  push = false,
+}) {
+  const zipInfo = ensureDemoZip(projectRoot, slug);
+  const worktreeDir = path.join(studioDir, `worktree-${branch}`);
+  if (push) runGit(repoDir, ['fetch', 'origin', branch]);
+  const hasOriginBranch = Boolean(runGit(repoDir, ['rev-parse', '--verify', `origin/${branch}`]));
+  const hasLocalBranch = Boolean(runGit(repoDir, ['rev-parse', '--verify', branch]));
+
+  try {
+    rmSync(worktreeDir, { recursive: true, force: true });
+    runGit(repoDir, ['worktree', 'prune']);
+    if (hasOriginBranch) {
+      execFileSync('git', ['-C', repoDir, 'worktree', 'add', '-B', branch, worktreeDir, `origin/${branch}`], { stdio: 'pipe' });
+    } else if (hasLocalBranch) {
+      execFileSync('git', ['-C', repoDir, 'worktree', 'add', worktreeDir, branch], { stdio: 'pipe' });
+    } else {
+      execFileSync('git', ['-C', repoDir, 'worktree', 'add', '--orphan', '-b', branch, worktreeDir], { stdio: 'pipe' });
+    }
+
+    copyFileSync(zipInfo.zipPath, path.join(worktreeDir, zipInfo.zipName));
+    writeFileSync(path.join(worktreeDir, 'PATCH_NOTES_KO.txt'), bbKo, 'utf8');
+    writeFileSync(path.join(worktreeDir, 'PATCH_NOTES_EN.txt'), bbEn, 'utf8');
+    const readme = renderDemoBuildReadme({
+      gameTitle: gameTitle || slug,
+      slug,
+      sourceCommit,
+      version,
+      zipName: zipInfo.zipName,
+      sizeMB: zipInfo.sizeMB,
+      sha256: zipInfo.sha256,
+      summaryLines,
+    });
+    writeFileSync(path.join(worktreeDir, 'README.md'), readme, 'utf8');
+
+    execFileSync('git', ['-C', worktreeDir, 'add', zipInfo.zipName, 'PATCH_NOTES_KO.txt', 'PATCH_NOTES_EN.txt', 'README.md'], { stdio: 'pipe' });
+    const status = runGit(worktreeDir, ['status', '--short']);
+    let commitHash = runGit(worktreeDir, ['rev-parse', '--short', 'HEAD']);
+    let committed = false;
+    if (status) {
+      const msg = `chore(${branch}): update Windows demo zip and Steam patch notes (${sourceCommit}${version ? ` / ${version}` : ''})`;
+      execFileSync('git', ['-C', worktreeDir, 'commit', '-m', msg], { stdio: 'pipe' });
+      commitHash = runGit(worktreeDir, ['rev-parse', '--short', 'HEAD']);
+      committed = true;
+    }
+    let pushed = false;
+    if (push) {
+      execFileSync('git', ['-C', worktreeDir, 'push', 'origin', branch], { stdio: 'pipe' });
+      pushed = true;
+    }
+    return {
+      ok: true,
+      branch,
+      commit: commitHash,
+      committed,
+      pushed,
+      zipName: zipInfo.zipName,
+      sizeMB: zipInfo.sizeMB,
+      sha256: zipInfo.sha256,
+      files: [zipInfo.zipName, 'PATCH_NOTES_KO.txt', 'PATCH_NOTES_EN.txt', 'README.md'],
+    };
+  } finally {
+    try {
+      execFileSync('git', ['-C', repoDir, 'worktree', 'remove', '--force', worktreeDir], { stdio: 'ignore' });
+    } catch {
+      rmSync(worktreeDir, { recursive: true, force: true });
+      runGit(repoDir, ['worktree', 'prune']);
+    }
+  }
+}
+

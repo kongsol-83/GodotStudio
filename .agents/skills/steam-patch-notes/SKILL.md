@@ -10,14 +10,16 @@ Steamworks 새 빌드(데모/본편) 업로드 전후로 Git 이력에서 플레
 ## 1. 로컬 원클릭 실행 (권장)
 
 1. 변경사항 커밋 완료 확인(`git -C projects/<slug> status --short`).
-2. 패치노트 자동 생성 + 클립보드 복사:
-   - 데모 빌드: `npm run patchnotes -- <slug> --demo`
+2. 패치노트 자동 생성 + 클립보드 복사 (+ `demo-build` 브랜치 한 세트 전달):
+   - 데모 빌드 + `demo-build` 브랜치(ZIP + `README.md` + `PATCH_NOTES_KO.txt` + `PATCH_NOTES_EN.txt`) 원격 푸시까지 한 번에:
+     `npm run patchnotes -- <slug> --demo --tag demo-v0.1.x --push-demo-branch`
+   - 로컬 패치노트만 미리 생성: `npm run patchnotes -- <slug> --demo`
    - 본편 빌드: `npm run patchnotes -- <slug>`
-   - 새 릴리스 태그·기준 커밋까지 확정: `npm run patchnotes -- <slug> --demo --tag demo-v0.1.x`
    - 영어 BBCode 복사 필요 시: `--copy en` (기본 `ko`, 오프라인 강제 시 `--no-ai`)
 3. 결과물 위치:
    - 아카이브: `projects/<slug>/docs/patch-notes/<YYYY-MM-DD>-<version>.md`
    - Steam 붙여넣기용: `projects/<slug>/docs/patch-notes/latest-steam-ko.txt`, `latest-steam-en.txt`
+   - `demo-build` 브랜치(퍼블리셔 전달용): `<slug>-demo-win64.zip`, `README.md`, `PATCH_NOTES_KO.txt`, `PATCH_NOTES_EN.txt`
    - 기준 커밋 상태: `projects/<slug>/docs/patch-notes/.state.json` (`--tag` 또는 `--mark-released` 시 갱신)
 
 ## 2. Git 태그 푸시 → GitHub Actions 자동 연동

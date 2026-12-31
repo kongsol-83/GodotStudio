@@ -12,9 +12,11 @@ import {
   collectPushLogEntries,
   parseConventionalSubject,
   renderArchiveMarkdown,
+  renderDemoBuildReadme,
   renderSteamBBCode,
   resolveBaseRef,
   saveState,
+  syncDemoBuildBranch,
 } from '../tools/lib/patchnotes.mjs';
 
 function git(dir, args) {
@@ -136,6 +138,31 @@ describe('steam patchnotes library', () => {
       assert.equal(baseFull.ref, c1);
       assert.ok(existsSync(path.join(tmp, 'docs', 'patch-notes', '.state.json')));
       assert.match(readFileSync(path.join(tmp, 'docs', 'patch-notes', '.state.json'), 'utf8'), new RegExp(c1));
+
+      // syncDemoBuildBranch packages ZIP + README + KO/EN patch notes on demo-build without disturbing main
+      mkdirSync(path.join(tmp, 'build'), { recursive: true });
+      mkdirSync(path.join(tmp, '.studio'), { recursive: true });
+      writeFileSync(path.join(tmp, 'build', 'sample-demo-win64.zip'), 'PK\x03\x04dummy-zip-payload', 'utf8');
+      const syncRes = syncDemoBuildBranch({
+        repoDir: tmp,
+        projectRoot: tmp,
+        studioDir: path.join(tmp, '.studio'),
+        slug: 'sample',
+        sourceCommit: c1.slice(0, 7),
+        version: 'demo-v0.1.0',
+        bbKo: '[h3]새로운 기능[/h3]\n',
+        bbEn: '[h3]New Features[/h3]\n',
+        summaryLines: ['Live capital weather'],
+        push: false,
+      });
+      assert.equal(syncRes.ok, true);
+      assert.equal(syncRes.committed, true);
+      assert.equal(git(tmp, ['branch', '--show-current']), 'master' === git(tmp, ['branch', '--show-current']) ? 'master' : 'main');
+      assert.match(git(tmp, ['show', 'demo-build:PATCH_NOTES_KO.txt']), /새로운 기능/);
+      assert.match(git(tmp, ['show', 'demo-build:PATCH_NOTES_EN.txt']), /New Features/);
+      const readme = renderDemoBuildReadme({ slug: 'sample', sourceCommit: c1.slice(0, 7), version: 'demo-v0.1.0', zipName: 'sample-demo-win64.zip', sizeMB: '1.00', sha256: 'abc', summaryLines: ['Live capital weather'] });
+      assert.match(readme, /PATCH_NOTES_KO\.txt/);
+      assert.match(readme, /PATCH_NOTES_EN\.txt/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -18,6 +18,7 @@ import {
   resolveRepoDir,
   runGit,
   saveState,
+  syncDemoBuildBranch,
 } from './lib/patchnotes.mjs';
 import { requireProject } from './lib/project.mjs';
 
@@ -54,6 +55,8 @@ if (!slug || flags.help) {
     '  --build-id <id>        Steam Build ID 메모 첨부',
     '  --tag [name]           현재 HEAD에 릴리스 Git 태그 생성 + 마지막 기준 커밋 갱신',
     '  --mark-released        태그 없이 마지막 패치노트 기준 커밋(.state.json)만 갱신',
+    '  --sync-demo-branch     demo-build 브랜치에 최신 데모 ZIP + README + KO/EN 패치노트 동시 커밋',
+    '  --push-demo-branch     --sync-demo-branch 와 함께 원격 origin/demo-build 까지 자동 푸시',
     '  --no-ai                Gemini 요약 없이 규칙 기반으로 즉시 생성',
     '  --copy <ko|en|none>    클립보드 자동 복사 언어 (기본: ko)',
     '  --dry-run              파일 저장/상태 갱신 없이 결과만 미리보기',
@@ -139,6 +142,7 @@ const archiveMd = renderArchiveMarkdown(notes, meta);
 let archiveFile = '';
 let koFile = '';
 let enFile = '';
+let demoBranchSync = null;
 
 if (!flags['dry-run']) {
   const outDir = path.join(p.root, 'docs', 'patch-notes');
@@ -167,6 +171,28 @@ if (!flags['dry-run']) {
     } else {
       log(`Git 태그 이미 존재함: ${explicitTag}`);
     }
+  }
+  if (channel === 'demo' && (flags['sync-demo-branch'] || flags['push-demo-branch'])) {
+    const summaryLines = [
+      ...notes.features.map((x) => x.en || x.ko),
+      ...notes.improvements.map((x) => x.en || x.ko),
+      ...notes.fixes.map((x) => x.en || x.ko),
+    ].filter(Boolean).slice(0, 6);
+    demoBranchSync = syncDemoBuildBranch({
+      repoDir,
+      projectRoot: p.root,
+      studioDir: p.studio,
+      gameTitle: p.name ? `${p.name}` : 'Crow-Coded (까마-디)',
+      slug,
+      sourceCommit: headHash.slice(0, 7),
+      version: version || dateStr,
+      bbKo,
+      bbEn,
+      summaryLines,
+      push: Boolean(flags['push-demo-branch']),
+    });
+    log(`demo-build 브랜치 동기화 완료: ${demoBranchSync.branch} (${demoBranchSync.commit}${demoBranchSync.pushed ? ', origin 푸시됨' : ', 로컬 커밋'})`);
+    log(`  포함 파일: ${demoBranchSync.files.join(', ')} (ZIP ${demoBranchSync.sizeMB} MB)`);
   }
 }
 
@@ -198,6 +224,7 @@ emit({
   model: notes.model,
   copied: copied ? copyLang : 'none',
   files: archiveFile ? { archive: rel(archiveFile), ko: rel(koFile), en: rel(enFile) } : null,
+  demoBranch: demoBranchSync,
   title_ko: notes.title_ko,
   title_en: notes.title_en,
   steam_ko: bbKo,
